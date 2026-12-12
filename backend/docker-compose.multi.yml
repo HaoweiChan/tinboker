@@ -75,7 +75,9 @@ services:
       # US only since 2026-11-24: from 11-10 to 11-22 the TW posts had a median of 602 views,
       # 10 of 26 under 500, below the episode posts' 760. The US posts had a median of 1,994.
       # JP/KR posted 3 times in all, at about 500 each.
-      MARKET_MOVE_MARKETS: "US"
+      # Off since 2026-12-13 (owner's call). Set "US" to resume, after previewing the cause
+      # text: MARKET_MOVE_MODEL has changed since the last live post (2026-11-30).
+      MARKET_MOVE_MARKETS: ""
       CORS_ORIGINS: '["https://tinboker.com","https://www.tinboker.com"]'
       # Marp render service runs as separate infra on its own docker network, only
       # reachable via its host-published :5004 — so go through the host gateway.
