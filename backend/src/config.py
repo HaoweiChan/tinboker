@@ -146,7 +146,7 @@ class Settings(BaseSettings):
     # How many recent threads to walk for new comments on each sync.
     social_comment_scan_posts: int = 25
     # Model used to triage a comment and draft a reply.
-    social_comment_model: str = "google/gemini-2.5-flash"
+    social_comment_model: str = "google/gemini-3.1-flash-lite"
 
     # Intraday market-move flash posts (services/market_moves.py). Comma-separated market
     # ids from market_moves.MARKETS (TW,US,JP,KR); empty (the default) = off. Same rule
@@ -170,7 +170,7 @@ class Settings(BaseSettings):
     market_move_theme_min_pct: float = 3.0
     market_move_max_theme_posts: int = 1
     # Extracts the one-line reason from headlines; the hedge wording is decided in code.
-    market_move_model: str = "google/gemini-2.5-flash"
+    market_move_model: str = "google/gemini-3.1-flash-lite"
 
     # ==================== 方格子 (vocus) syndication ====================
     # vocus publishes no developer API; we drive the endpoints its own editor uses.

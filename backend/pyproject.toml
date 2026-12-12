@@ -8,10 +8,11 @@ dependencies = [
     # Rasterises the OG covers and stock cards; needs libcairo2 (see Dockerfile). Was
     # only in requirements.txt, so `uv sync` produced a venv where every .png route 500s.
     "cairosvg==2.7.1",
-    "fastapi==0.104.1",
+    "fastapi==0.109.2",
     "finmind>=1.9.2",
     "firebase-admin>=6.0.0",
     "httpx==0.25.2",
+    "anyio>=4.4,<5",
     "massive>=2.0.3",
     "pandas>=2.0.0",
     "psycopg2-binary>=2.9.0",

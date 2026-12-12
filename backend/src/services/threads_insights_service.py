@@ -453,7 +453,16 @@ class ThreadsInsightsService:
         if cursor:
             params["after"] = cursor
         async with httpx.AsyncClient(timeout=8.0) as client:
-            payload = await self._get(client, f"{self._user_id}/threads", params)
+            try:
+                payload = await self._get(client, f"{self._user_id}/threads", params)
+            except ThreadsAPIError as exc:
+                if cursor and not exc.retryable:
+                    # A rejected (e.g. expired) page cursor would fail every later cycle
+                    # too; drop it so the next one restarts from a fresh window.
+                    await asyncio.to_thread(
+                        _write_daily_cursor, None, None, state.get("daily_synced_at") or now
+                    )
+                raise
             posts = payload.get("data") or []
             counts = await self._capture_posts(client, posts, capture_replies=False)
         paging = payload.get("paging") or {}
