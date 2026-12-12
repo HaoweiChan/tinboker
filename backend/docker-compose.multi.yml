@@ -69,6 +69,13 @@ services:
       # triaged Threads replies (#887): the public block is only as fresh as this sync.
       # "0" turns the timer off; 抓新留言 in the tab still syncs on demand.
       SOCIAL_COMMENT_SYNC_MINUTES: "30"
+      # Intraday market-move flash posts (services/market_moves.py), same production-only
+      # rule: posts straight to Threads, no draft step. Dry-run on any env with
+      # GET /api/admin/threads/market-moves/preview?market=TW&lane=index&force=true.
+      # US only since 2026-11-24: from 11-10 to 11-22 the TW posts had a median of 602 views,
+      # 10 of 26 under 500, below the episode posts' 760. The US posts had a median of 1,994.
+      # JP/KR posted 3 times in all, at about 500 each.
+      MARKET_MOVE_MARKETS: "US"
       CORS_ORIGINS: '["https://tinboker.com","https://www.tinboker.com"]'
       # Marp render service runs as separate infra on its own docker network, only
       # reachable via its host-published :5004 — so go through the host gateway.
@@ -128,7 +135,7 @@ services:
       POSTGRES_DB: podcast_db
       POSTGRES_USER: podcast_user
       FIRESTORE_DATABASE_ID: graphfolio-db
-      RELEASE_EPISODE_MAX_AGE_DAYS: "60"
+      RELEASE_EPISODE_MAX_AGE_DAYS: "90"
       TAXONOMY_REQUIRE_MEMBER_REASONS: "true"
       CORS_ORIGINS: '["https://dev.tinboker.com","http://localhost:5173","http://localhost:3000"]'
       MARP_SERVICE_URL: http://host.docker.internal:5004

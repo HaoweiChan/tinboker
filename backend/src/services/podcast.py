@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from src.config import settings
+from src.services.podcast_visibility import hidden_podcast_names, visibility_cache_tag
 from src.models.podcast import Podcast, Episode
 from src.schemas.search import SearchResultItem
 from src.tag_registry import (
@@ -62,12 +63,7 @@ logger = logging.getLogger(__name__)
 # render it as plain text, never as a link (frontend/src/lib/sectors.ts mirrors this set).
 UMBRELLA_EXPOSURE_IDS: frozenset[str] = frozenset({"sector_semiconductor"})
 
-# Podcasts hidden from every public surface (channel list, feed, search, by-name).
-# "曲博科技教室" is a near-dormant show with only ~2 analysed episodes; it adds noise
-# without value. Hidden here at the release chokepoint rather than via
-# content_sources.active=False so it stays version-controlled and the pipeline can
-# still ingest it (in case it picks back up). Matched on exact podcast_name.
-HIDDEN_PODCAST_NAMES: frozenset[str] = frozenset({"曲博科技教室"})
+
 
 
 def _sector_redirects() -> dict[str, str]:
@@ -241,18 +237,16 @@ class PodcastService:
 
         Sourced from the content_sources registry (Postgres): active podcasts
         whose language is in settings.release_podcast_languages. Cached in Redis.
-        Returns None when no language restriction is configured (filter off).
+        An empty language list permits every active language; hidden shows stay hidden.
         An empty/unavailable registry yields an empty set (fail closed — never
         leak out-of-scope shows), and is not cached so it retries next call.
         """
         langs = settings.release_podcast_languages
-        if not langs:
-            return None
-        cache_key = f"release:allowed_podcasts:{','.join(sorted(langs))}"
+        cache_key = f"release:allowed_podcasts:{visibility_cache_tag()}:{','.join(sorted(langs))}"
         cached = await cache_get(cache_key)
         if cached is not None:
             try:
-                return frozenset(json.loads(cached))
+                return frozenset(json.loads(cached)) - hidden_podcast_names()
             except Exception:
                 pass
         names = await asyncio.to_thread(self._query_allowed_podcast_names, langs)
@@ -266,7 +260,7 @@ class PodcastService:
                 "Release allowlist resolved to 0 podcasts for languages %s — "
                 "content_sources empty or DB unavailable; serving no episodes.", langs,
             )
-        return frozenset(names)
+        return frozenset(names) - hidden_podcast_names()
 
     @staticmethod
     def _query_allowed_podcast_names(langs: List[str]) -> List[str]:
@@ -284,7 +278,7 @@ class PodcastService:
                 langset = set(langs)
                 return [
                     s.name for s in items
-                    if (s.language or "") in langset and s.name not in HIDDEN_PODCAST_NAMES
+                    if (not langset or (s.language or "") in langset) and s.name not in hidden_podcast_names()
                 ]
             finally:
                 db.close()
@@ -430,7 +424,7 @@ class PodcastService:
         """Stable signature of the active release scope, for cache-key isolation."""
         langs = settings.release_podcast_languages
         lang_part = ",".join(sorted(langs)) if langs else "all"
-        return f"{lang_part}:{settings.release_episode_max_age_days}"
+        return f"{lang_part}:{settings.release_episode_max_age_days}:{visibility_cache_tag()}"
 
     @staticmethod
     def _content_cache_tag(content_fields: Optional[Collection[str]]) -> str:
@@ -477,31 +471,50 @@ class PodcastService:
             return None
         try:
             dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
         except ValueError:
             try:
-                dt = datetime.strptime(s[:10], '%Y-%m-%d')
+                dt = datetime.strptime(s[:10], '%Y-%m-%d').replace(tzinfo=timezone.utc)
             except ValueError:
                 return None
         return int(dt.timestamp() * 1000)
 
     @staticmethod
+    def _preferred_release_ms(spotify_release_date, released_at_ms: Optional[int]) -> Optional[int]:
+        """Use precise release time for date-only Spotify values when days agree."""
+        spotify_ms = PodcastService._spotify_release_ms(spotify_release_date)
+        if spotify_ms is None:
+            return released_at_ms
+        date_only = False
+        if isinstance(spotify_release_date, str):
+            value = spotify_release_date.strip()
+            try:
+                date_only = datetime.strptime(value, "%Y-%m-%d").date().isoformat() == value
+            except ValueError:
+                pass
+        if date_only and released_at_ms is not None:
+            spotify_day = datetime.fromtimestamp(spotify_ms / 1000, tz=timezone.utc).date()
+            released_day = datetime.fromtimestamp(released_at_ms / 1000, tz=timezone.utc).date()
+            if released_day == spotify_day:
+                return released_at_ms
+        return spotify_ms
+
+    @staticmethod
     def _episode_release_ms(episode: Episode) -> int:
-        """Publish time for recency/sort: prefer the true Spotify publish date,
-        then released_at_ms, then created_time."""
-        sp = PodcastService._spotify_release_ms(getattr(episode, 'spotify_release_date', None))
-        if sp is not None:
-            return sp
-        return episode.released_at_ms if episode.released_at_ms is not None else (episode.created_time or 0)
+        """Publish time for recency/sort, retaining precision when dates agree."""
+        preferred = PodcastService._preferred_release_ms(
+            getattr(episode, 'spotify_release_date', None), episode.released_at_ms
+        )
+        return preferred if preferred is not None else (episode.created_time or 0)
 
     def _dict_release_ms(self, ep: dict) -> int:
         """Publish time (Unix ms) for a raw Firestore episode dict.
-        Prefers spotify_release_date, then released_at_ms, then created_time."""
-        sp = self._spotify_release_ms(ep.get('spotify_release_date'))
-        if sp is not None:
-            return sp
+        Uses released_at_ms when its UTC day matches Spotify, then created_time."""
         r = self.transformer._normalize_released_at_ms(ep.get('released_at_ms'))
-        if r is not None:
-            return r
+        preferred = self._preferred_release_ms(ep.get('spotify_release_date'), r)
+        if preferred is not None:
+            return preferred
         return self.transformer.datetime_to_timestamp_ms(ep.get('created_time', datetime.now()))
 
     @staticmethod
@@ -532,6 +545,8 @@ class PodcastService:
         and always drop content-empty placeholder episodes."""
         out = []
         for ep in episodes:
+            if ep.podcast_name in hidden_podcast_names():
+                continue
             if not PodcastService._episode_has_content(ep):
                 continue
             if allowed is not None and ep.podcast_name not in allowed:
@@ -543,6 +558,8 @@ class PodcastService:
 
     async def _episode_in_scope(self, episode: Episode) -> bool:
         """Whether a single episode is visible under the current release scope."""
+        if episode.podcast_name in hidden_podcast_names():
+            return False
         allowed = await self._allowed_podcast_names()
         if allowed is not None and episode.podcast_name not in allowed:
             return False
@@ -607,7 +624,9 @@ class PodcastService:
                 podcasts.append(Podcast(
                     id=name, name=name, episode_count=len(data['episodes']),
                     created_at=data['created_at'], updated_at=data['updated_at'],
-                    image_url=image_url or covers.get(name),
+                    # One source for every show: our mirrored cover first. Spotify's CDN
+                    # URL is only the fallback for a show not mirrored yet.
+                    image_url=covers.get(name) or image_url,
                     popularity_rank=self._popularity_rank_for(name, popularity),
                 ))
 
@@ -680,7 +699,7 @@ class PodcastService:
             podcast = Podcast(
                 id=podcast_name, name=podcast_name, episode_count=len(episodes),
                 created_at=created_at, updated_at=updated_at,
-                image_url=latest_image_url or fallback_image_url or covers.get(podcast_name),
+                image_url=covers.get(podcast_name) or latest_image_url or fallback_image_url,
             )
             try:
                 await cache_set(cache_key, json.dumps(podcast.dict(), default=str), CACHE_TTL["podcast_item"])
@@ -797,6 +816,8 @@ class PodcastService:
         from the doc) so a missing artifact 404s instead of silently 404-ing in the
         audio element. Since P5 the media host serves mp3s directly — no signing.
         """
+        if podcast_name in hidden_podcast_names():
+            return None
         episode_dict = self.firestore_service.get_document("episodes", episode_id)
         if not episode_dict or episode_dict.get('podcast_name') != podcast_name:
             return None
@@ -1938,8 +1959,9 @@ class PodcastService:
         inst_foreign = inst.get("foreign") or {}
         caps = await self._tw_market_caps_cached()
         us_caps = await self._us_market_caps_cached(all_tickers)
+        # 成交值 is TW-only: a theme's US members (NVDA, TSM ADR …) trade an order of
+        # magnitude more dollar volume and would decide every bubble's size.
         trading_windows = await self._tw_trading_value_windows_cached(all_tickers)
-        us_trading_windows = await self._us_trading_value_windows_cached(all_tickers)
         out: list[dict] = []
         for s in board:
             members = s.get("members") or []
@@ -1952,7 +1974,6 @@ class PodcastService:
             exposure_tvals = {
                 window: sum(
                     _fin(values.get((m.get("ticker") or "").strip(), 0.0))
-                    + _fin(us_trading_windows.get(window, {}).get((m.get("ticker") or "").strip().upper(), 0.0))
                     for m in members
                 )
                 for window, values in trading_windows.items()
@@ -2094,60 +2115,6 @@ class PodcastService:
             await cache_set(cache_key, json.dumps(caps), CACHE_TTL["stock_ohlcv"])
         return caps or {}
 
-    def _read_us_trading_value_windows_twd(
-        self,
-        tickers: list[str],
-        windows: tuple[int, ...] = (1, 7, 30, 90),
-    ) -> dict[str, dict[str, float]]:
-        """Read warmed US OHLCV and return ``{window: {ticker: close*volume NT$}}``."""
-        from src.database.models import StockDailyOHLC
-        from src.services.providers.base import is_us_ticker
-
-        us_tickers = sorted({t.strip().upper() for t in tickers if is_us_ticker(t.strip())})
-        totals: dict[str, dict[str, float]] = {str(window): {} for window in windows}
-        if not us_tickers:
-            return totals
-
-        start = (datetime.utcnow() - timedelta(days=max(windows) + 20)).strftime("%Y-%m-%d")
-        rows_by_ticker: dict[str, list] = {}
-        for session in get_session():
-            rows = (
-                session.query(
-                    StockDailyOHLC.ticker,
-                    StockDailyOHLC.date,
-                    StockDailyOHLC.close,
-                    StockDailyOHLC.volume,
-                )
-                .filter(StockDailyOHLC.ticker.in_(us_tickers), StockDailyOHLC.date >= start)
-                .order_by(StockDailyOHLC.ticker.asc(), StockDailyOHLC.date.asc())
-                .all()
-            )
-            for row in rows:
-                rows_by_ticker.setdefault(row.ticker, []).append(row)
-            break
-
-        for ticker, rows in rows_by_ticker.items():
-            dates = [row.date for row in rows if row.date]
-            if not dates:
-                continue
-            latest = datetime.strptime(max(dates), "%Y-%m-%d").date()
-            cutoffs = {
-                str(window): latest - timedelta(days=window - 1)
-                for window in windows
-            }
-            for row in rows:
-                if not row.date or not row.close or not row.volume:
-                    continue
-                try:
-                    row_date = datetime.strptime(row.date, "%Y-%m-%d").date()
-                    value = float(row.close) * float(row.volume) * settings.usd_twd_rate
-                except (TypeError, ValueError):
-                    continue
-                for window_key, cutoff in cutoffs.items():
-                    if row_date >= cutoff:
-                        totals[window_key][ticker] = totals[window_key].get(ticker, 0.0) + value
-        return totals
-
     def _read_tw_trading_value_windows(
         self,
         tickers: list[str],
@@ -2272,30 +2239,6 @@ class PodcastService:
                         total[window_key][ticker] = total[window_key].get(ticker, 0.0) + tval
                         foreign[window_key][ticker] = foreign[window_key].get(ticker, 0.0) + fval
         return {"total": total, "foreign": foreign}
-
-    async def _us_trading_value_windows_cached(self, tickers: list[str]) -> dict[str, dict[str, float]]:
-        """``{window_days: {ticker: cumulative trading value NT$}}`` for warmed US stocks."""
-        universe = ",".join(sorted({ticker.strip().upper() for ticker in tickers if ticker.strip()}))
-        universe_key = hashlib.sha1(universe.encode("utf-8")).hexdigest()[:12] if universe else "empty"
-        cache_key = f"sectors:us_trading_value_windows_twd:v1:{universe_key}"
-        memory_cache = getattr(self, "_us_trading_value_windows_memory_cache", {})
-        cached_at, memory_value = memory_cache.get(cache_key, (0.0, None))
-        if memory_value and time.time() - cached_at < CACHE_TTL["stock_ohlcv"]:
-            return memory_value
-
-        cached = await cache_get(cache_key)
-        if cached:
-            try:
-                vals = json.loads(cached)
-                self._us_trading_value_windows_memory_cache = {cache_key: (time.time(), vals)}
-                return vals
-            except Exception:
-                pass
-        vals = await asyncio.to_thread(self._read_us_trading_value_windows_twd, tickers)
-        if vals:
-            self._us_trading_value_windows_memory_cache = {cache_key: (time.time(), vals)}
-            await cache_set(cache_key, json.dumps(vals), CACHE_TTL["stock_ohlcv"])
-        return vals or {}
 
     # ── Theme discovery (admin curation queue) ────────────────────────────────
     _THEME_SCAN_FIELDS = [
@@ -2779,11 +2722,20 @@ class PodcastService:
     ) -> Episode:
         """Patch allowed fields directly in Firestore (dev debug editor)."""
         from fastapi import HTTPException
+        updates = dict(updates)
+        invalidate_caches = updates.pop("invalidate_caches", False)
+        if type(invalidate_caches) is not bool:
+            raise HTTPException(status_code=422, detail="invalidate_caches must be boolean")
+        clear_summary_image = updates.pop("clear_summary_image", False)
+        if type(clear_summary_image) is not bool:
+            raise HTTPException(status_code=422, detail="clear_summary_image must be boolean")
         allowed = {"summary_content", "key_insights", "related_tickers", "tags"}
         bad_keys = set(updates.keys()) - allowed
         if bad_keys:
             raise HTTPException(status_code=422, detail=f"Fields not patchable: {', '.join(sorted(bad_keys))}")
-        if not updates:
+        if clear_summary_image:
+            updates.update({"summary_image": None, "summary_image_url": None, "summary_image_public_url": None})
+        if not updates and not invalidate_caches:
             raise HTTPException(status_code=422, detail="No fields to update")
         episode_dict = self.firestore_service.get_document("episodes", episode_id)
         if not episode_dict:
@@ -2791,12 +2743,13 @@ class PodcastService:
         if episode_dict.get("podcast_name") != podcast_name:
             raise HTTPException(status_code=404, detail=f"Episode {episode_id} not found for podcast {podcast_name}")
         try:
-            await self._write_episode_fields(episode_id, updates)
+            if updates:
+                await self._write_episode_fields(episode_id, updates)
             await self._invalidate_episode_cache(podcast_name, episode_id)
             # When related_tickers change (e.g. a content regen), the per-ticker
             # sentiment cards are served from a separate ticker_insights:* cache the
             # episode bust above does NOT cover — clear it too.
-            if "related_tickers" in updates:
+            if invalidate_caches or "related_tickers" in updates:
                 await self._invalidate_ticker_insight_cache(podcast_name)
             # Refresh the Cloudflare edge for this env so the patched content shows
             # immediately instead of waiting out s-maxage (≤1h). Best-effort.
@@ -2860,10 +2813,14 @@ class PodcastService:
         detail-page sentiment cards stay stale for up to INSIGHT_TTL (2h).
         Best-effort: a cache hiccup must not fail the write.
         """
+        from src.services.insight_service import _scope_tag
+
+        scope = _scope_tag()
         for pattern in (
-            "ticker_insights:by_ticker:*",
-            f"ticker_insights:by_podcaster:{podcast_name}:*",
-            "ticker_insights:trending:*",
+            f"ticker_insights:by_ticker:{scope}:*",
+            f"ticker_insights:by_podcaster:v2:{scope}:{podcast_name}:*",
+            f"ticker_insights:recent:v2:{scope}:*",
+            f"ticker_insights:trending:{scope}:*",
         ):
             try:
                 await cache_delete_pattern(pattern)

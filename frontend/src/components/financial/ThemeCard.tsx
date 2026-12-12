@@ -1,10 +1,15 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronDown, ChevronUp, Play } from 'lucide-react';
+import { ChevronDown, ChevronUp, Play, Share2 } from 'lucide-react';
 import { Card } from '@/components/ui';
 import { Change, PodAvatar, SentimentChip } from '@/components/redesign';
+import { StockCardShareModal } from '@/components/charts/StockCardShareModal';
+import { renderThemeCardPng } from '@/lib/themeCardImage';
+import { useAppStore } from '@/store/useAppStore';
+import { SaveCheck } from '@/components/financial/SaveCheck';
 import { formatDate } from '@/lib/date';
 import { cn } from '@/lib/utils';
+import { isCardBodyTap } from '@/lib/cardTap';
 import { windowReturnsKey } from '@/hooks/useTickerWindowReturns';
 import type { PickWindowReturns } from '@/services/types';
 import type { ThemeCardData, ThemeMention } from '@/services/api/themeViews';
@@ -15,6 +20,9 @@ interface ThemeCardProps {
   windowsMap: Map<string, PickWindowReturns>;
   podcastImage?: string;
   onPlaySegment?: (episodeId: string, startTimeMs: number) => void;
+  /** 我的清單 state and toggle; the corner check is hidden when no toggle is given. */
+  saved?: boolean;
+  onToggleSaved?: () => void;
   className?: string;
 }
 
@@ -40,8 +48,10 @@ function mean(values: (number | null | undefined)[]): number | null {
 
 /** A theme a show has been talking about: when it started, what it said, and how the
  *  companies it named have done since that FIRST mention. */
-export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastImage, onPlaySegment, className }) => {
+export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastImage, onPlaySegment, saved = false, onToggleSaved, className }) => {
   const [open, setOpen] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const colorMode = useAppStore((st) => st.stockColorMode);
   const first = card.mentions[0];
   const latest = card.mentions[card.mentions.length - 1];
   const rows = card.tickers.map((t) => ({
@@ -51,7 +61,10 @@ export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastI
   const averages = METRICS.map((m) => ({ ...m, value: mean(rows.map((r) => r.windows?.[m.key])) }));
 
   return (
-    <Card className={cn('p-4', className)}>
+    <Card
+      className={cn('cursor-pointer p-4', className)}
+      onClick={(e) => { if (isCardBodyTap(e)) setOpen((v) => !v); }}
+    >
       <div className="flex items-start gap-3">
         <PodAvatar src={podcastImage} name={card.podcaster} kind="solid" size={36} className="w-9 h-9 rounded-md object-cover shrink-0" />
         <div className="flex-1 min-w-0">
@@ -67,7 +80,27 @@ export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastI
             )}
           </div>
         </div>
+        {/* Actions, apart from the date: share, then the bookmark as the right anchor. */}
+        <div className="-mr-2 -mt-2.5 flex shrink-0 items-center">
+          <button
+            type="button"
+            aria-label="分享圖卡"
+            title="分享圖卡"
+            onClick={() => setSharing(true)}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <Share2 size={14} />
+          </button>
+          {onToggleSaved && <SaveCheck saved={saved} onToggle={onToggleSaved} className="-ml-2" />}
+        </div>
       </div>
+      {sharing && (
+        <StockCardShareModal
+          ticker={card.theme_label}
+          load={() => renderThemeCardPng({ card, podcastImage, rows, averages, colorMode })}
+          onClose={() => setSharing(false)}
+        />
+      )}
 
       <p className={cn('text-base text-foreground/85 leading-relaxed mt-3', !open && 'line-clamp-3')}>{first.thesis}</p>
 
@@ -89,11 +122,15 @@ export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastI
               </div>
             ))}
           </div>
-          {/* Stays inside the card; the right edge fades out to show there is more to swipe,
-             and the trailing padding lets the last tile scroll clear of the fade. */}
+          {/* One row that scrolls sideways at every width, so cards in a grid keep the
+             same height however many stocks they list. The right edge fades to show
+             there is more, and the trailing padding lets the last tile clear the fade.
+             Touch swipes with no scrollbar; a mouse gets a hairline one (scroll-quiet),
+             whose space is reserved even when nothing overflows (md:overflow-x-scroll) so
+             a two-stock card is exactly as tall as a nine-stock one. */}
           <ul
             aria-label="成分股走勢"
-            className="mt-2 flex snap-x gap-2 overflow-x-auto pb-1.5 pr-8 [scrollbar-width:thin] [mask-image:linear-gradient(to_right,black_calc(100%-2rem),transparent)]"
+            className="scroll-quiet mt-2 flex snap-x gap-2 overflow-x-auto pb-1.5 pr-8 md:overflow-x-scroll [mask-image:linear-gradient(to_right,black_calc(100%-2rem),transparent)]"
           >
             {rows.map((r) => (
               <li key={r.ticker} className="w-36 shrink-0 snap-start rounded-md border border-border p-2.5">
@@ -115,15 +152,22 @@ export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastI
         </>
       )}
 
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className="flex min-h-10 items-center gap-1 text-xs text-accent-info mt-1 hover:underline"
-      >
-        {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-        {open ? '收合' : card.mentions.length > 1 ? `連續提及 ${card.mentions.length} 集` : '查看這一集'}
-      </button>
+      {/* The whole card is the tap target; the chevron only shows which way it goes
+          and keeps the toggle reachable from the keyboard. */}
+      <div className="mt-1 flex items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          {card.mentions.length > 1 ? `連續提及 ${card.mentions.length} 集` : ''}
+        </span>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-label={open ? '收合' : '展開'}
+          className="flex h-6 w-10 items-center justify-center rounded text-muted-foreground/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        >
+          {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        </button>
+      </div>
 
       {open && (
         <div className="mt-1 pt-3 border-t border-border">
@@ -132,12 +176,17 @@ export const ThemeCard: React.FC<ThemeCardProps> = ({ card, windowsMap, podcastI
               <li key={m.episode_id} className="text-sm">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <span className="tabular-nums">{formatDate(m.released_at_ms)}</span>
-                  <Link to={`/episode/${encodeURIComponent(m.episode_id)}`} className="hover:text-accent-info hover:underline">
-                    {m.episode_number ? `EP${m.episode_number}` : '這一集'}
-                  </Link>
+                  {/* An old mention's episode may be outside the public window: text, not a dead link. */}
+                  {m.episode_public ? (
+                    <Link to={`/episode/${encodeURIComponent(m.episode_id)}`} className="hover:text-accent-info hover:underline">
+                      {m.episode_number ? `EP${m.episode_number}` : '這一集'}
+                    </Link>
+                  ) : (
+                    <span>{m.episode_number ? `EP${m.episode_number}` : '較早的集數'}</span>
+                  )}
                   <StanceChip stance={m.stance} />
                   {m.conviction === 'tentative' && <span>語氣保留</span>}
-                  {onPlaySegment && m.start_ms != null && (
+                  {onPlaySegment && m.episode_public && m.start_ms != null && (
                     <button
                       type="button"
                       onClick={() => onPlaySegment(m.episode_id, m.start_ms as number)}

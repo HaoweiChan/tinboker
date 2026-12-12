@@ -357,6 +357,33 @@ export const InstitutionalResponseSchema = z.object({
 export type InstitutionalRow = z.infer<typeof InstitutionalRowSchema>;
 export type InstitutionalResponse = z.infer<typeof InstitutionalResponseSchema>;
 
+// GET /api/stocks/{ticker}/quote — last close, day change, 52-week range and the
+// exchange's valuation ratios, all from Postgres (backend quote_from_bars). The wording
+// built from it lives in shared/stockQuote.js, shared with the crawler body.
+export const StockQuoteSchema = z.object({
+  ticker: z.string(),
+  name: z.string().nullable(),
+  market: z.string(),
+  date: z.string(),
+  close: z.number(),
+  prev_close: z.number().nullable(),
+  change: z.number().nullable(),
+  change_pct: z.number().nullable(),
+  volume: z.number().nullable(),
+  high_52w: z.number(),
+  low_52w: z.number(),
+  range_from: z.string(),
+  valuation: z.object({
+    date: z.string(),
+    pe: z.number().nullable(),
+    pb: z.number().nullable(),
+    dividend_yield: z.number().nullable(),
+    source: z.string().nullable(),
+  }).nullable(),
+});
+
+export type StockQuote = z.infer<typeof StockQuoteSchema>;
+
 // ============================================
 // Interactive Model Schemas
 // ============================================
@@ -572,18 +599,26 @@ export const EpisodeMentionsResponseSchema = z.object({
   disclaimer: z.string(),
 });
 
-/** GET /api/episodes/{id}/cross-show — how other shows spoke about this episode's tickers. */
+/** Public episode subjects; cross-show comparison rows remain member-only. */
+const CrossShowSubjectSchema = z.object({
+  mention_type: z.enum(['ticker', 'sector']),
+  ticker: z.string().nullable(),
+  exposure_id: z.string().nullable(),
+  name: z.string().nullable().optional(),
+  stance: z.enum(['BULLISH', 'BEARISH', 'NEUTRAL']).nullable().optional(),
+});
 export const CrossShowResponseSchema = z.object({
   episode_id: z.string(),
   window_days: z.number(),
   podcaster: z.string().nullable(),
   as_of: z.string().nullable(),
   shows_in_window: z.number(),
-  rows: z.array(z.object({
-    ticker: z.string(),
-    name: z.string().nullable().optional(),
-    stance: z.enum(['BULLISH', 'BEARISH', 'NEUTRAL']).nullable().optional(),
-    others: z.object({ shows: z.number(), mentions: z.number(), bull: z.number(), neutral: z.number(), bear: z.number() }),
+  compared: z.number().default(0),
+  opposite: z.number().default(0),
+  // Absent from responses cached before this field existed (the CDN keys API GETs by URL).
+  subjects: z.array(CrossShowSubjectSchema).default([]),
+  rows: z.array(CrossShowSubjectSchema.extend({
+    others: z.object({ shows: z.number(), mentions: z.number(), bull: z.number(), neutral: z.number(), bear: z.number(), unknown: z.number().default(0), lean: z.enum(['BULLISH', 'BEARISH', 'NEUTRAL']).nullable().optional() }),
     relation: z.enum(['aligned', 'opposite', 'reserved', 'firmer', 'split', 'alone']),
   })),
   disclaimer: z.string(),

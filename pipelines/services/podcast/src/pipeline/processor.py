@@ -6,6 +6,8 @@ This module contains the EpisodeProcessor class that orchestrates all processing
 
 from typing import Dict
 
+from shared.platform_client import sync_episode_mentions
+
 from src.models.podcast_models import PodcastEpisode
 
 from .config import PipelineConfig
@@ -25,7 +27,12 @@ from .steps import (
     validate_episode,
 )
 from .steps.theme_views import extract_theme_views
-from .utils import determine_language, required_artifact_urls, retain_episode_audio
+from .utils import (
+    determine_language,
+    required_artifact_urls,
+    required_episode_artifact_urls,
+    retain_episode_audio,
+)
 
 
 class EpisodeProcessor:
@@ -161,14 +168,17 @@ class EpisodeProcessor:
             # Step 5: Persist the episode doc into Postgres (the only content store)
             persist_episode(self.config, self.services, episode_data)
 
+            # Step 5d: Export ticker insights per platform contract
+            export_ticker_insights(self.config, self.services, episode_data)
+
+            if self.config.rerun_from in (None, "download", "transcribe", "summarize", "upload"):
+                sync_episode_mentions(episode_data.episode_id)
+
             # Optional theme views use the transcript and write only through the API.
             extract_theme_views(self.config, self.services, episode_data)
 
             # Step 5b: Ingest into knowledge wiki (best-effort)
             ingest_into_wiki(self.config, self.services, episode_data)
-
-            # Step 5d: Export ticker insights per platform contract
-            export_ticker_insights(self.config, self.services, episode_data)
 
             # Step 5f: Stage the summary on 方格子 (best-effort, off by default)
             trigger_syndicate(self.config, self.services, episode_data)
@@ -225,6 +235,10 @@ class EpisodeProcessor:
             # stored release date authoritative for MP3 retention on reruns.
             if existing.get("released_at_ms") is not None:
                 episode_data.api_data["released_at_ms"] = existing["released_at_ms"]
+            # Carry the explicit regen completion contract into the later skip gate.
+            episode_data.api_data["artifact_completion_policy"] = existing.get("artifact_completion_policy")
+            episode_data.api_data["summary_content"] = existing.get("summary_content")
+            episode_data.api_data["generation_metadata"] = existing.get("generation_metadata")
             # Load episode ID
             episode_data.episode_id = existing.get('id')
             
@@ -405,6 +419,9 @@ class EpisodeProcessor:
             required = required_artifact_urls(
                 skip_summarize=self.config.skip_summarize,
                 store_audio=retain_episode_audio(episode_data.api_data, self.config.store_audio),
+            )
+            required = required_episode_artifact_urls(
+                {**episode_data.api_data, **(episode_data.gcs_urls or {})}, default=required
             )
             if episode_data.gcs_urls and all(
                 episode_data.gcs_urls.get(f) for f in required

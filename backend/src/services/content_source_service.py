@@ -246,6 +246,7 @@ class ContentSourceService:
             transcript_service=data.transcript_service,
             transcript_model=data.transcript_model,
             active=data.active,
+            social_enabled=data.social_enabled,
             extra=data.extra,
             last_updated_by=updated_by,
         )

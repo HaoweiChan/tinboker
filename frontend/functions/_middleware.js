@@ -23,22 +23,10 @@
 // to the unmodified SPA: this middleware can never break a page.
 
 import { ABOUT, TERMS, METHODOLOGY } from '../shared/sitePages.js';
-import { RELATION_ZH, comparableRows, crossShowLead, othersLine, stanceZh } from '../shared/crossShow.js';
+import { CROSS_SHOW_LOCKED, crossShowLead, stanceZh } from '../shared/crossShow.js';
+import { closeSentence, quoteLead, rangeSentence, stockDisplayName, stockTitle, valuationSentence } from '../shared/stockQuote.js';
 
-const CRAWLER = /bot|crawl|spider|mediapartners|facebookexternalhit|facebot|twitterbot|\bline\b|slackbot|whatsapp|telegrambot|discordbot|pinterest|linkedinbot|redditbot|embedly|quora|skypeuripreview|applebot|googlebot|bingbot|baiduspider|yandex|duckduckbot/i;
-
-// Podcast 觀點 from the last week are members-only on the page, so they are left out
-// of the crawler body too — serving Googlebot what a reader is asked to pay for is
-// cloaking. Everything older stays free and indexable.
-// KEEP IN SYNC with src/lib/insightPaywall.ts (its check asserts this number).
-const INSIGHT_PAYWALL_DAYS = 7;
-const freeInsights = (rows) => {
-  const cutoff = Date.now() - INSIGHT_PAYWALL_DAYS * 86400e3;
-  return (rows || []).filter((i) => {
-    const t = Date.parse(i.podcast_launch_time || '');
-    return !Number.isFinite(t) || t <= cutoff;
-  });
-};
+const CRAWLER = /bot|crawl|spider|mediapartners|facebookexternalhit|facebot|twitterbot|\bline\b|slackbot|whatsapp|telegrambot|discordbot|pinterest|linkedinbot|redditbot|embedly|quora|skypeuripreview|applebot|googlebot|google-inspectiontool|googleother|bingbot|baiduspider|yandex|duckduckbot/i;
 
 const BRAND_IMG = 'https://tinboker.com/brand/tinboker-square-dark-1080.png';
 const CACHE_1H = { cf: { cacheTtl: 3600, cacheEverything: true } };
@@ -69,8 +57,8 @@ export const tagNoindex = (total) => !(Number(total) >= MIN_TAG_EPISODES);
 // (the by-sector enrichment missed its deadline) stays indexable.
 export const MIN_SECTOR_EPISODES = 2;
 export const sectorNoindex = (total) => total != null && Number(total) < MIN_SECTOR_EPISODES;
-// Stock pages: indexable only with at least this many FREE 觀點 (older than the paywall
-// window, inside the 90 days the page shows). Measured 2026-10-01 over the 255 stock URLs
+// Stock pages: indexable only with at least this many 觀點 (inside the 90 days the page
+// shows). Measured 2026-10-01 over the 255 stock URLs
 // in the sitemap: 19 rendered no 觀點 at all (title + footer, ~100 characters), 79 had
 // fewer than three — one or two thesis lines under a heading — and the median crawler
 // body was 743 characters. Those are the pages AdSense's "low value content" describes.
@@ -198,17 +186,24 @@ const labelled = (items) => ul(items.map((i) => `<strong>${esc(i.label)}：</str
 // carrying '(#time:ms)' anchors, '[text](#tag:x)' links, paragraphs. The client strips the
 // same anchors (src/utils/timeFormat.ts), so the text matches what the page renders.
 // The page's H1 is the episode title, so summary headings shift down one level.
-export function mdToHtml(md) {
+// Articles also strip inline formatting/list markers and use h2/h3 headings.
+export function mdToHtml(md, isArticle = false) {
   const out = [];
-  for (const block of String(md || '').split(/\n{2,}/)) {
-    const t = block.trim()
+  for (const block of String(md || '').split(isArticle ? /\r?\n[ \t]*\r?\n/ : /\n{2,}/)) {
+    let t = block.trim()
       .replace(/\(#time:\s*\d+\)/g, '')
       .replace(/\[([^\]]+)\]\(#[^)]*\)/g, '$1')
       .trim();
+    if (isArticle) {
+      t = t.replace(/^[ \t]*(?:[-+*]|\d+[.)])[ \t]+/gm, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[*`]/g, '')
+        .trim();
+    }
     if (!t) continue;
     const h = t.match(/^(#{1,3})\s+([\s\S]*)$/);
     if (h) {
-      const lvl = Math.min(h[1].length + 1, 4);
+      const lvl = isArticle ? Math.max(h[1].length, 2) : Math.min(h[1].length + 1, 4);
       out.push(`<h${lvl}>${esc(h[2].trim())}</h${lvl}>`);
     } else {
       out.push(`<p>${esc(t).replace(/\n/g, '<br>')}</p>`);
@@ -245,8 +240,7 @@ const tallySentence = (name, t) =>
 // draw into text. Counts only: nothing here is gated, the page shows all of it to everyone.
 
 // 誰在談: how many of the 90-day mentions each show accounts for, most-vocal first.
-// Counts only, like WhoTalksTile — which is also why paywalled rows are counted: the
-// tile shows these totals to everyone, and a count gives away none of a row's text.
+// Counts only, like WhoTalksTile.
 export function whoTalks(insights) {
   const by = new Map();
   for (const i of insights || []) if (i.podcaster) by.set(i.podcaster, (by.get(i.podcaster) || 0) + 1);
@@ -427,11 +421,18 @@ export async function metaFor(pathname, origin, api) {
   let m = pathname.match(/^\/episode\/([^/]+)\/?$/);
   if (m) {
     const id = decodeURIComponent(m[1]);
-    // cross-show is the page's 其他節目怎麼看 panel: an enrichment with a deadline.
+    // Cross-show supplies the discussed subjects and counts with a deadline.
     const [r, cross] = await Promise.all([
       fetch(`${api}/api/episodes/${encodeURIComponent(id)}`),
       withTimeout(getJson(`${api}/api/episodes/${encodeURIComponent(id)}/cross-show`, CACHE_1H), 5000),
     ]);
+    // A 404 here is an episode outside the release window (or never existed). The page
+    // used to answer 200 with the bare SPA shell — title "聽播客 TinBoker", 12 characters
+    // of text, no canonical — and Search Console listed 1,089 such URLs on 2026-10-15
+    // as "Duplicate without user-selected canonical": a thousand identical empty pages
+    // on the domain. Say so with a real 404. Any other failure (5xx, timeout) is not
+    // proof the episode is gone, so it still falls back to the untouched page.
+    if (r.status === 404) return { notFound: true };
     if (!r.ok) return null;
     const e = await r.json();
     // Mirror EpisodeDetail's title/name derivation exactly (episode_title field).
@@ -445,13 +446,6 @@ export async function metaFor(pathname, origin, api) {
     }
     image ||= BRAND_IMG;
     const chs = chapters(e.summary_content);
-    // Ticker names come from the sector baskets; the episode itself only carries symbols.
-    const names = {};
-    const sectors = new Map();
-    for (const s of e.sector_exposures || []) {
-      if (s.exposure_id) sectors.set(s.exposure_id, s);
-      for (const t of s.resolved_tickers || []) if (t.ticker && t.name) names[t.ticker] = t.name;
-    }
     const released = e.released_at_ms ? new Date(e.released_at_ms).toISOString() : null;
     // Mirrors the PodcastEpisode JSON-LD EpisodeDetail builds client-side.
     const ld = {
@@ -464,22 +458,20 @@ export async function metaFor(pathname, origin, api) {
       ...(released ? { datePublished: released } : {}),
       ...(chs.length ? { hasPart: chs.map((c) => ({ '@type': 'Clip', name: c.title, startOffset: c.sec, url: `${url}#t-${c.sec}` })) } : {}),
     };
-    // Same sentences CrossShowPanel renders (shared/crossShow.js): what the OTHER shows
-    // said about this episode's tickers before it aired — the part of the page that is
-    // not a restatement of the episode.
-    const crossRows = comparableRows(cross);
-    const crossHtml = crossRows.length
-      ? `<h2>其他節目怎麼看</h2><p>${esc(crossShowLead(cross))}</p>${ul(crossRows.map((row) =>
-        `${stockLink(row.ticker, row.name)}：本集${esc(stanceZh(row.stance))}，其他 ${esc(othersLine(row.others))} — ${esc(RELATION_ZH[row.relation] || '')}`))}`
-        + `<p>比較的是各節目公開說法之間的異同，不是對股價的判斷。${a('/methodology#stance', '看多、看空怎麼判定')}</p>`
+    // Public subjects and aggregate counts mirror the signed-out episode panel.
+    // Other shows' per-subject comparisons never enter the crawler body.
+    const crossHtml = cross?.subjects?.length
+      ? `<h2>這集談到的</h2><p>${esc(crossShowLead(cross))}</p>`
+        + ul(cross.subjects.map((subject) => `${subject.mention_type === 'ticker'
+          ? stockLink(subject.ticker, subject.name)
+          : sectorLink({ exposure_id: subject.exposure_id, display_name: subject.name })} · 本集：${subject.stance ? esc(stanceZh(subject.stance)) : '—'}`))
+        + `<p>${esc(CROSS_SHOW_LOCKED)}</p>`
       : '';
     const body = `<p>${podcasterLink(name)}${released ? ` · ${esc(day(released))}` : ''}</p>`
       + ((e.key_insights || []).length ? `<h2>重點</h2>${ul(e.key_insights.map(esc))}` : '')
       + (chs.length ? `<h2>章節</h2>${ul(chs.map((c) => `${hms(c.sec)} ${esc(c.title)}`))}` : '')
       + crossHtml
-      + mdToHtml(e.summary_content)
-      + ((e.related_tickers || []).length ? `<h2>相關個股</h2>${ul(e.related_tickers.map((t) => stockLink(t, names[t])))}` : '')
-      + (sectors.size ? `<h2>產業 / 題材</h2>${ul([...sectors.values()].map(sectorLink))}` : '');
+      + mdToHtml(e.summary_content);
     return {
       title,
       description: `${name} · ${title} — 結構化摘要與重點。`,
@@ -505,7 +497,8 @@ export async function metaFor(pathname, origin, api) {
       type: 'article',
       url,
       body: (a_.subtitle ? `<p>${esc(a_.subtitle)}</p>` : '')
-        + ((a_.key_points || []).length ? `<h2>重點</h2>${ul(a_.key_points.map(esc))}` : ''),
+        + ((a_.key_points || []).length ? `<h2>重點</h2>${ul(a_.key_points.map(esc))}` : '')
+        + mdToHtml(a_.body_content, true),
       ld: [{
         '@context': 'https://schema.org', '@type': 'Article', headline: a_.title, url, image,
         ...(a_.published_at ? { datePublished: a_.published_at } : {}),
@@ -523,25 +516,29 @@ export async function metaFor(pathname, origin, api) {
     const since = iso(new Date(Date.now() - 90 * 86400e3));
     // heat + flows are enrichments with a deadline (each ~1.5 s warm): a slow one costs
     // the page a section, never the crawl.
-    const [ins, secs, basic, heat, flows] = await Promise.all([
+    // quote is Postgres-only (price, change, 52-week range, exchange ratios, name). It
+    // replaced /basic here, which went to FinMind/Massive on every cold crawl.
+    const [ins, secs, quote, heat, flows] = await Promise.all([
       getJson(`${api}/api/ticker-insights/by-ticker/${enc}?start_date=${since}&end_date=${iso(new Date())}`),
       getJson(`${api}/api/sectors/by-ticker/${enc}`),
-      getJson(`${api}/api/stocks/${enc}/basic`),
+      withTimeout(getJson(`${api}/api/stocks/${enc}/quote`, CACHE_1H), 6000),
       withTimeout(getJson(`${api}/api/tickers/${enc}/mention-heat?days=730`, CACHE_1H), 6000),
       withTimeout(getJson(`${api}/api/stocks/${enc}/institutional?days=60`, CACHE_1H), 6000),
     ]);
-    const name = basic && basic.name ? `${basic.name}（${sym}）` : sym;
-    const url = `${origin}/stock/${enc}`;
-    // The tally counts every mention (the page shows that total to everyone); only
-    // the readable 觀點 are restricted to the free window.
+    // 981A answers with the listing it is (00981A); name it and point the canonical
+    // there, as the React page does with a redirect.
+    const listed = quote && quote.ticker ? quote.ticker : sym;
+    const name = stockDisplayName(quote && quote.name, listed);
+    const url = `${origin}/stock/${encodeURIComponent(listed)}`;
     const insights = ins || [];
-    const readable = freeInsights(insights);
+    const readable = insights;
     const t = tally(insights);
     const latest = readable[0];
-    // The description is the page's own numbers, so no two ticker pages read alike.
-    const description = t.total && latest
-      ? `${tallySentence(name, t)}最近：${latest.podcaster}（${day(latest.podcast_launch_time)}）${latest.bluf_thesis || ''}`.slice(0, 160)
-      : `查看 ${name} 的即時股價走勢，以及最新提到此標的的 Podcast 摘要與分析。`;
+    // The description is the page's own numbers, so no two ticker pages read alike. The
+    // price facts lead: they are what a "<code> 股價" searcher decides to click on.
+    const description = (quoteLead(name, quote) + (t.total && latest
+      ? `${tallySentence(name, t)}最近：${latest.podcaster}（${day(latest.podcast_launch_time)}）${latest.bluf_thesis || ''}`
+      : `查看 ${name} 的股價走勢，以及最新提到此標的的 Podcast 摘要與分析。`)).slice(0, 160);
     const members = (secs && secs.items) || [];
     // The page's own numbers, as text: 誰在談 (WhoTalksTile), the chart's mention strip
     // and 聲量水位 pane (TradingViewChart), and the 三大法人 card (InstitutionalFlowCard).
@@ -560,14 +557,18 @@ export async function metaFor(pathname, origin, api) {
       + (sums.length
         ? `<h2>三大法人買賣超</h2>${ul(sums.map((f) => esc(`近 ${f.days} 個交易日：三大法人合計${lotsZh(f.total)}，其中外資${lotsZh(f.foreign)}`)))}`
         : '');
-    const body = (insights.length ? `<p>${esc(tallySentence(name, t))}</p>` : '')
+    const priceFacts = closeSentence(quote) + rangeSentence(quote);
+    const body = (priceFacts
+      ? `<h2>股價</h2><p>${esc(priceFacts)}</p>${valuationSentence(quote) ? `<p>${esc(valuationSentence(quote))}</p>` : ''}`
+      : '')
+      + (insights.length ? `<p>${esc(tallySentence(name, t))}</p>` : '')
       + numbers
       + (members.length ? `<h2>產業 / 題材</h2>${ul(members.map((s) => `${sectorLink(s)}${s.reason ? `：${esc(s.reason)}` : ''}`))}` : '')
       + (readable.length ? `<h2>Podcast 觀點</h2>${ul(readable.map((i) =>
         `${esc(day(i.podcast_launch_time))} · ${podcasterLink(i.podcaster)} · ${esc(sentimentZh(i.sentiment_label))}`
         + `${i.time_horizon ? ` · ${esc(i.time_horizon)}` : ''} · ${a(`/episode/${encodeURIComponent(i.episode_id)}`, i.bluf_thesis || '')}`))}` : '');
     return {
-      title: `${name} · 股價與相關 Podcast`,
+      title: stockTitle(name, quote),
       description,
       image: BRAND_IMG,
       type: 'website',
@@ -721,6 +722,21 @@ export function renderPage(meta) {
 // gets a proper card even though the page is not indexed.
 export async function onRequest(context) {
   const url = new URL(context.request.url);
+  // A hashed bundle that is not (yet) on the edge used to get the SPA shell back as a
+  // 200 text/html, under /assets/*'s year-long immutable Cache-Control. The service
+  // worker precached that HTML as the JS bundle during a deploy and the app stayed a
+  // white page until the next update. A real 404 makes the precache install fail and
+  // retry instead.
+  if (url.pathname.startsWith('/assets/')) {
+    const asset = await context.next();
+    if ((asset.headers.get('content-type') || '').includes('text/html')) {
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      });
+    }
+    return asset;
+  }
   const { res, noindex } = await handle(context, url);
   if (PROD_HOSTS.has(url.hostname) && !noindex) return res;
   try {
@@ -775,6 +791,9 @@ async function handle(context, url) {
     const meta = await metaFor(url.pathname, url.origin, api);
     const res = await next();
     if (!meta) return wrap(res, isTag);
+    // Same SPA body (a human who follows an old link still sees the page's own 找不到
+    // message), but a 404 status and noindex so crawlers drop the URL.
+    if (meta.notFound) return wrap(new Response(res.body, { status: 404, headers: res.headers }), true);
     if (!(res.headers.get('content-type') || '').includes('text/html')) return wrap(res, isTag);
 
     const full = meta.title ? `${meta.title} | ${SITE}` : SITE;

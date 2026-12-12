@@ -30,6 +30,7 @@ from src.routers.translations import router as translations_router
 from src.routers.admin_translations import router as admin_translations_router
 from src.routers.sources import router as sources_router
 from src.routers.admin_sources import router as admin_sources_router
+from src.routers.admin_mentions import router as admin_mentions_router
 from src.routers.admin_pipeline import router as admin_pipeline_router
 from src.routers.admin_pipeline_trial import router as admin_pipeline_trial_router
 from src.routers.admin_system import router as admin_system_router
@@ -63,6 +64,9 @@ logging.basicConfig(
     level=getattr(logging, settings.log_level.strip().upper(), logging.WARNING),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# yfinance logs every unresolvable ticker at ERROR ("possibly delisted"); the US history
+# backfill retries ~170 dead tickers every 6h by design (~700 lines a day).
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 
 @asynccontextmanager
@@ -362,6 +366,17 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(_scheduled_posts_bg())
 
+    # Intraday market-move flash posts. Its own task so a slow tick never delays the
+    # posting slots; idle unless MARKET_MOVE_MARKETS is set (production only).
+    async def _market_moves_bg():
+        try:
+            from src.services.market_moves import run_periodic
+            await run_periodic(interval_seconds=60.0)
+        except Exception as e:
+            print(f"Warning: market moves worker stopped: {e}")
+
+    asyncio.create_task(_market_moves_bg())
+
     # 每日一集 to vocus, once a night, only where DAILY_PICK_AUTOPUBLISH is set (staging).
     async def _daily_pick_bg():
         try:
@@ -462,6 +477,7 @@ app.include_router(billing_router)  # /api/billing/plans — public, stays on ev
 # edits made on dev still reflect in prod (see cache_delete_pattern_all_envs for the
 # cross-env cache purge that backs this).
 if not settings.is_production:
+    app.include_router(admin_mentions_router)  # per-episode mention sync; the pipeline calls staging
     app.include_router(admin_translations_router)
     app.include_router(admin_sources_router)
     app.include_router(admin_pipeline_router)

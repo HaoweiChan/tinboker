@@ -7,7 +7,9 @@ Mirrors the current tinboker-agents config at the time of writing:
   - services/news/feeds.json           (6 RSS feeds)
 
 This is an insert-only seed (see ContentSourceService.seed_from_config): it populates
-empty tables and never overwrites operator edits. Once Phase 2 flips the agents pipeline
+empty tables and never overwrites operator edits. A row deleted in admin IS re-inserted on the next
+boot with these values, so a show that should stay off is seeded ``active: False``
+rather than deleted (Motley Fool Money came back live that way on 2026-10-16). Once Phase 2 flips the agents pipeline
 to pull GET /api/sources, this module is just the initial bootstrap — the table becomes
 the source of truth.
 """
@@ -91,7 +93,7 @@ PODCAST_SOURCES: list[dict] = [
         "source_type": "podcast", "language": "zh-TW", "region": "TW",
         "name": "兆華與股惑仔",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/99999901",
-        "spotify_url": "https://open.spotify.com/show/36S9s4P2x93o11w4t6s04t",
+        "spotify_url": "https://open.spotify.com/show/6cMUsVRnTCrCqo4rs8LBjQ",
         "cover_image_url": "https://files.soundon.fm/1635818543881-b02d557d-abe2-4a48-bf4f-11260f92fd27.jpeg",
         "lookback_days": 60,
         "transcript_service": "groq", "transcript_model": "whisper-large-v3",
@@ -101,9 +103,21 @@ PODCAST_SOURCES: list[dict] = [
         "source_type": "podcast", "language": "zh-TW", "region": "TW",
         "name": "韭菜畢業班",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/99999902",
-        "spotify_url": "https://open.spotify.com/show/7nZ5g4M8L9G2fXz1k4JpQW",
+        # No spotify_url: the Spotify show named 韭菜畢業班 (66ENh5UtNA3pPNOT0IZjO1) is a
+        # different program — 0 of our 172 episode titles match it (checked 2026-10-15).
         "cover_image_url": "https://files.soundon.fm/1609506945529-0f43a0fb-0db1-43e3-9aeb-ccd56474cb96.jpeg",
         "lookback_days": 60,
+        "transcript_service": "groq", "transcript_model": "whisper-large-v3",
+        "active": True,
+    },
+    {
+        "source_type": "podcast", "language": "zh-TW", "region": "TW",
+        "name": "鈔錢部署｜盧燕俐",
+        "social_enabled": False,
+        "feed_url": "https://feeds.soundon.fm/podcasts/3066dd74-f792-49dd-a506-4c6997f2dc8c.xml",
+        "spotify_url": "https://open.spotify.com/show/6GoDDPgApWgTTIQnDmpo4V",
+        "cover_image_url": "https://files.soundon.fm/1767345041244-17d2ad26-43ea-47d0-834d-95f0d7e16b75.jpeg",
+        "lookback_days": 30, "max_episodes": 10,
         "transcript_service": "groq", "transcript_model": "whisper-large-v3",
         "active": True,
     },
@@ -114,18 +128,21 @@ PODCAST_SOURCES: list[dict] = [
         "name": "Bloomberg Masters in Business Podcast",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/4112705",
         "spotify_url": "https://open.spotify.com/show/5LGxKlY6fzXS3tGsjB23Cb",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Exchanges at Goldman Sachs",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/753888",
         "spotify_url": "https://open.spotify.com/episode/2qNxiLun8EvNNnowUp3iaN",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "CNBC's Fast Money",
+        # On the site, not on social: its Threads posts had a median of 382 views
+        # (2026-09-23..10-27), the account's lowest — a US desk show for a TW audience.
+        "social_enabled": False,
         "feed_url": "https://podcasttomp3.com/podcasts/v2/385199",
         "spotify_url": "https://open.spotify.com/show/6bdGOAWb664x8wXfoiwFTV",
         "lookback_days": 30, "active": True,
@@ -135,77 +152,77 @@ PODCAST_SOURCES: list[dict] = [
         "name": "The Disciplined Investor",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/745155",
         "spotify_url": "https://open.spotify.com/show/5vtvEVDPUi4221imwhXyXt",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Invest Like the Best",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/982387",
         "spotify_url": "https://open.spotify.com/show/22fi0RqfoBACCuQDv97wFO",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Inside the Strategy Room",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/768284",
         "spotify_url": "https://open.spotify.com/show/4TcFfiQ0e6OYuc5kRDLxqj",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "The Tech M&A Podcast",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/688826",
         "spotify_url": "https://open.spotify.com/show/4t1zDAifgsv0kvdBagRjBj",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "The Long View",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/558036",
         "spotify_url": "https://open.spotify.com/show/21UMpSDjAl7HzyQ0M0wvLw",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "The Meb Faber Show",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/743157",
         "spotify_url": "https://open.spotify.com/show/4RajWGfe80Wfy9J6rswE4L",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Motley Fool Money",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/51305",
         "spotify_url": "https://open.spotify.com/show/7tXRc97C1fA0epHAGQuJOE",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Private Equity Funcast",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/215225",
         "spotify_url": "https://open.spotify.com/show/0klTgf4aQagSa7pWacqjJ5",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "The Intrinsic Value Podcast",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/786362",
         "spotify_url": "https://open.spotify.com/show/7dnn22EWyo6MLsPaR492BM",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Capital Allocators",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/222998",
         "spotify_url": "https://open.spotify.com/show/3q6PrjHVfRzpD2lN1g2XRU",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
     {
         "source_type": "podcast", "language": "en",
         "name": "Dealcast",
         "feed_url": "https://podcasttomp3.com/podcasts/v2/4585725",
         "spotify_url": "https://open.spotify.com/show/2zBShB8SrybR8GPHlH0lBD",
-        "lookback_days": 30, "active": True,
+        "lookback_days": 30, "active": False,
     },
 ]
 

@@ -13,6 +13,7 @@ config. Read-only, short-timeout, stdlib-only — no new dependency on ``shared`
 from __future__ import annotations
 
 import json
+import logging
 import os
 import urllib.error
 import urllib.parse
@@ -100,6 +101,10 @@ def social_enabled_for(podcast_name: str | None, *, timeout: float = 10.0) -> bo
     because losing them silently for every show is worse than generating a few that the
     platform will refuse to publish anyway.
     """
+    forced = os.getenv("PODCAST_SOCIAL_ENABLED")
+    if forced is not None:
+        return forced.strip().lower() in {"1", "true", "yes", "on"}
+
     global _SOCIAL_ENABLED_CACHE
     if _SOCIAL_ENABLED_CACHE is None:
         items = fetch_sources("podcast", timeout=timeout)
@@ -244,3 +249,59 @@ def put_theme_views(
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def news_drafts_request(body: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Read drafting limits or stage a media-backed draft; never publish."""
+    base = admin_base_url()
+    token = os.environ.get("TINBOKER_SOCIAL_TOKEN")
+    if not base or not token:
+        return None
+    path = "/api/admin/promo/news-drafts" + ("/state" if body is None else "")
+    request = urllib.request.Request(
+        f"{base}{path}",
+        data=None if body is None else json.dumps(body, ensure_ascii=False).encode(),
+        headers=_headers({
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        }),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            payload = json.loads(response.read().decode())
+        return payload if isinstance(payload, dict) else None
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        print(f"Warning: news draft handoff unavailable ({type(exc).__name__})")
+        return None
+
+
+def sync_episode_mentions(episode_id: str, *, timeout: float = 45.0) -> bool:
+    """Refresh mentions after episode and ticker writes; never fail ingestion.
+
+    Goes to admin_base_url() (staging in production): the endpoint is an admin route,
+    and every environment shares one database, so any env writes the same rows.
+    """
+    base = admin_base_url()
+    token = os.environ.get("TINBOKER_WRITE_TOKEN")
+    if not base or not token or not episode_id:
+        logging.getLogger(__name__).warning(
+            "Mention sync skipped for %s: admin URL, write token, or episode ID missing",
+            episode_id,
+        )
+        return False
+    try:
+        path = urllib.parse.quote(episode_id, safe="")
+        request = urllib.request.Request(
+            f"{base}/api/admin/episodes/{path}/sync-mentions",
+            data=b"", method="POST",
+            headers=_headers({"Authorization": f"Bearer {token}"}),
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if not 200 <= response.status < 300:
+                raise ValueError(f"HTTP {response.status}")
+        return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Mention sync failed for %s (%s); periodic reconciliation will retry",
+            episode_id, type(exc).__name__,
+        )
+        return False

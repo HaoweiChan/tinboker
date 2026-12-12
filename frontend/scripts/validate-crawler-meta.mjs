@@ -13,6 +13,33 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import { comparableRows, crossShowLead, othersLean } from '../shared/crossShow.js';
+import { rangeSentence } from '../shared/stockQuote.js';
+
+// Only an opposite stance is a disagreement; a neutral on either side is not.
+{
+  const o = { shows: 2, mentions: 3, bull: 3, neutral: 0, bear: 0 };
+  const rows = [
+    { ticker: 'A', stance: 'NEUTRAL', relation: 'reserved', others: o },
+    { ticker: 'B', stance: 'BEARISH', relation: 'opposite', others: o },
+    { ticker: 'C', stance: null, relation: 'alone', others: { ...o, shows: 0 } },
+  ];
+  assert.deepEqual(comparableRows({ rows }).map((r) => r.ticker), ['B', 'A'], 'opposites first, uncompared dropped');
+  assert.deepEqual(rows.map((r) => r.ticker), ['A', 'B', 'C'], 'the API response is not reordered in place');
+  assert.deepEqual(rows.map(othersLean), ['BULLISH', 'BULLISH', null]);
+  assert.equal(othersLean({ stance: 'BULLISH', relation: 'split', others: o }), null);
+  assert.equal(othersLean({ stance: null, relation: 'split', others: { ...o, lean: 'NEUTRAL' } }), 'NEUTRAL', 'other shows lean independently of a missing sector stance');
+  assert.equal(othersLean({ stance: null, relation: 'split', others: { ...o, lean: null, unknown: 3 } }), null, 'unknown opinions do not fabricate a neutral lean');
+  assert.ok(crossShowLead({ window_days: 30, compared: 3, opposite: 0 }).endsWith('沒有看法相反的。'));
+}
+
+const CROSS_SUBJECTS = [
+  { mention_type: 'ticker', ticker: '2330', exposure_id: null, name: '台積電', stance: 'BULLISH' },
+  { mention_type: 'ticker', ticker: '2327', exposure_id: null, name: '國巨', stance: 'NEUTRAL' },
+  { mention_type: 'sector', ticker: null, exposure_id: 'sector_mlcc', name: '被動元件 MLCC', stance: null },
+];
+let crossSubjects = CROSS_SUBJECTS;
+let crossCompared = 2;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const mw = await import(resolve(here, '../functions/_middleware.js'));
@@ -58,6 +85,12 @@ assert.equal(mdToHtml('<b>x</b>'), '<p>&lt;b&gt;x&lt;/b&gt;</p>', 'summary text 
 
 const now = new Date();
 const daysAgo = (n) => new Date(now.getTime() - n * 86400e3).toISOString();
+// GET /api/stocks/{t}/quote (backend routers/stock.py quote_from_bars).
+const QUOTE = {
+  ticker: '2330', name: '台積電', market: 'TW', date: '2026-11-21', close: 1450, prev_close: 1465,
+  change: -15, change_pct: -1.02, volume: 31234567, high_52w: 1520, low_52w: 980, range_from: '2025-11-21',
+  valuation: { date: '2026-11-21', pe: 20.66, pb: 7.52, dividend_yield: 1.08, source: 'twse' },
+};
 const INSIGHTS = [
   { episode_id: 'e1', podcaster: 'Gooaye 股癌', podcast_launch_time: daysAgo(1), ticker: '2330', sentiment_label: 'BULLISH', time_horizon: '長期', bluf_thesis: '台積電是 AI 供應鏈核心持股，長期 EPS 趨勢向上。' },
   { episode_id: 'e2', podcaster: '財經一路發', podcast_launch_time: daysAgo(10), ticker: '2330', sentiment_label: 'NEUTRAL', time_horizon: '中期', bluf_thesis: '估值已高，等待回檔。' },
@@ -127,11 +160,8 @@ globalThis.fetch = async (url) => {
   if (u.includes('/cross-show')) {
     return json({
       episode_id: 'abc123', window_days: 30, podcaster: '股癌', as_of: '2026-09-20', shows_in_window: 9,
-      rows: [
-        { ticker: '2330', name: '台積電', stance: 'BULLISH', others: { shows: 5, mentions: 12, bull: 9, neutral: 3, bear: 0 }, relation: 'aligned' },
-        { ticker: '2327', name: '國巨', stance: 'BEARISH', others: { shows: 2, mentions: 3, bull: 3, neutral: 0, bear: 0 }, relation: 'opposite' },
-        { ticker: '6981', name: null, stance: null, others: { shows: 0, mentions: 0, bull: 0, neutral: 0, bear: 0 }, relation: 'alone' },
-      ],
+      // The public route: counts only, the rows are members-only.
+      subjects: crossSubjects, rows: [], compared: crossCompared, opposite: crossCompared ? 1 : 0,
       disclaimer: 'x',
     });
   }
@@ -155,14 +185,21 @@ globalThis.fetch = async (url) => {
   }
   if (u.endsWith('/api/weekly')) return json({ weeks: [{ week: '2026-W36', start: '2026-08-31', end: '2026-09-06', episode_count: 12 }] });
   if (u.includes('/api/episodes/')) return json(EPISODE);
-  if (u.includes('/api/articles/')) return json({ title: '測試文章', subtitle: '這是一段夠長的文章副標，會直接當成 meta description 使用', key_points: ['第一點'] });
+  if (u.includes('/api/articles/')) return json({
+    title: '測試文章', subtitle: '這是一段夠長的文章副標，會直接當成 meta description 使用', key_points: ['第一點'],
+    body_content: '# 文章主題\n\n這是**文章正文**，包含*斜體*、`代碼`與[參考資料](https://example.com)。\n\n## 次標題\n\n- 第一項\n+ 第二項\n* 第三項\n1. 第四項\n\n### 細節\n\n<script>alert("x")</script> & 風險',
+  });
   if (u.includes('/api/tags/registry')) return json({ tags: [{ slug: 'ai', display_zh: '人工智慧' }] });
   if (u.includes('/api/ticker-insights/by-ticker/')) return json(INSIGHTS);
   if (u.includes('/api/ticker-insights/by-podcaster/')) return json(INSIGHTS);
   if (u.includes('/api/ticker-insights/trending')) return json([{ ticker: '2330', count: 68, sentiment_label: 'BULLISH' }]);
   if (u.includes('/api/sectors/by-ticker/')) return json({ items: [{ exposure_id: 'sector_mlcc', display_name: '被動元件 MLCC', reason: '核心供應商。' }] });
   if (u.includes('/api/sectors')) return json({ sectors: [{ exposure_id: 'sector_mlcc', display_name: '被動元件 MLCC', description: '題材描述。' }] });
-  if (/\/api\/stocks\/[^/]+\/basic/.test(u)) return json({ ticker: '2330', name: '台積電' });
+  if (/\/api\/stocks\/[^/]+\/quote/.test(u)) {
+    // 981A is the bare form of 00981A: the quote answers with the listing it resolved to.
+    const t = decodeURIComponent(u.match(/stocks\/([^/]+)\/quote/)[1]);
+    return json({ ...QUOTE, ticker: t === '981A' ? '00981A' : t });
+  }
   if (/\/api\/podcast\/[^/]+\/episodes/.test(u)) return json([EPISODE]);
   if (/\/api\/podcast\/[^/]+$/.test(u)) return json({ image_url: 'https://x/show.jpg' });
   if (u.endsWith('/api/podcast')) return json([{ name: 'Gooaye 股癌', episode_count: 18 }]);
@@ -177,7 +214,7 @@ try {
     ['/', null],
     ['/episode/abc123', 'EP500 測試'],
     ['/article/my-slug', '測試文章'],
-    ['/stock/2330', '台積電（2330） · 股價與相關 Podcast'],
+    ['/stock/2330', '台積電（2330）股價、本益比、殖利率 · Podcast 觀點'],
     ['/topics/ai', '#人工智慧'],
     ['/topics/AI', '#人工智慧'],                       // normalizer path
     ['/topics/quantum-computing', '#quantum computing'], // registry miss → fallback
@@ -207,6 +244,15 @@ try {
   // The whole point: distinct pages must not share a title.
   assert.equal(titles.size, cases.length - 1, 'route titles collided (/topics/ai and /topics/AI are the same page)');
 
+  const article = await metaFor('/article/my-slug', ORIGIN, API);
+  assert.equal(article.body,
+    '<p>這是一段夠長的文章副標，會直接當成 meta description 使用</p><h2>重點</h2><ul><li>第一點</li></ul>'
+    + '<h2>文章主題</h2><p>這是文章正文，包含斜體、代碼與參考資料。</p>'
+    + '<h2>次標題</h2><p>第一項<br>第二項<br>第三項<br>第四項</p><h3>細節</h3>'
+    + '<p>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; 風險</p>',
+    'article body follows key points with escaped text and stripped Markdown');
+  assert.ok(renderPage(article).includes('這是文章正文'), 'article text reaches the crawler page');
+
   // Dynamic families: the body is the page's own content, with links into the site,
   // and at least one JSON-LD object. The length floor is what makes a page more than
   // a title: below it, crawlers are back to evaluating an empty shell.
@@ -218,19 +264,27 @@ try {
     assert.ok(epPage.includes(needle), `episode body missing ${needle}`);
   }
   assert.equal((epPage.match(/href="\/sector\/sector_mlcc"/g) || []).length, 1, 'duplicate sector exposures collapse to one link');
-  // 其他節目怎麼看: the one section that is not a restatement of the episode itself.
+  // 這集談到的: the one section that is not a restatement of the episode itself.
   for (const needle of [
-    '<h2>其他節目怎麼看</h2>',
-    '有 2 檔在發布前 30 天內也被其他節目談到（同期共 9 個節目）：1 檔與其他節目同向、1 檔相反。',
-    '台積電（2330）</a>：本集看多，其他 5 個節目、12 次提及：9 看多 · 3 中立 · 0 看空 — 與其他節目同向',
-    '國巨（2327）</a>：本集看空，其他 2 個節目、3 次提及：3 看多 · 0 中立 · 0 看空 — 與其他節目相反',
-    'href="/methodology#stance"',
+    '<h2>這集談到的</h2>',
+    '有 2 項在發布前 30 天內也被其他節目談到，其中 1 項看法相反。',
+    '各個股與題材在本集與其他節目的看法對照是會員內容。',
   ]) {
     assert.ok(epPage.includes(needle), `episode body missing ${needle}`);
   }
-  assert.ok(!epPage.includes('只有這個節目談到'), 'a ticker nobody else mentioned has nothing to compare and is left out');
-  assert.ok(epPage.indexOf('其他節目怎麼看') < epPage.indexOf('聯準會鴿聲振奮台股'), 'the cross-show section comes before the summary');
+  assert.ok(epPage.indexOf('這集談到的') < epPage.indexOf('聯準會鴿聲振奮台股'), 'the cross-show section comes before the summary');
   assert.ok(readFileSync(resolve(here, '../src/components/episode/CrossShowPanel.tsx'), 'utf8').includes("shared/crossShow.js'"), 'CrossShowPanel no longer reads shared/crossShow.js');
+  crossCompared = 0;
+  const alonePage = renderPage(await metaFor('/episode/abc123', ORIGIN, API));
+  assert.ok(alonePage.includes('<h2>這集談到的</h2>'), 'subjects without other shows still render');
+  assert.ok(alonePage.includes('有 0 項在發布前 30 天'), 'zero comparison lead stays accurate');
+  assert.ok(alonePage.includes('被動元件 MLCC</a> · 本集：—'), 'themes without stance render a dash');
+  crossSubjects = [];
+  const emptyPage = renderPage(await metaFor('/episode/abc123', ORIGIN, API));
+  assert.ok(!emptyPage.includes('<h2>這集談到的</h2>'), 'no content_mentions means no panel despite summary tickers');
+  assert.ok(!emptyPage.includes('<h2>相關個股</h2>'), 'summary tickers do not create a second section');
+  crossSubjects = CROSS_SUBJECTS;
+  crossCompared = 2;
   assert.deepEqual(ldTypes(episode), ['PodcastEpisode', 'BreadcrumbList']);
   assert.equal(episode.ld[0].hasPart.length, 2, 'one Clip per timestamped chapter');
   assert.equal(episode.ld[0].hasPart[0].url, `${ORIGIN}/episode/abc123#t-37`);
@@ -247,22 +301,37 @@ try {
 
   const stock = await metaFor('/stock/2330', ORIGIN, API);
   const stockPage = renderPage(stock);
-  assert.ok(stock.description.startsWith('台積電（2330） 近 30 天 3 集 Podcast 提及：2 看多 · 1 中立 · 0 看空。'), `stock description is live data: ${stock.description}`);
+  // The price facts lead the description (what a "2330 股價" searcher clicks on), then
+  // the page's own Podcast numbers.
+  assert.ok(stock.description.startsWith('台積電（2330）11/21 收盤 1,450.00 元，跌 15.00（-1.02%），成交量 31,235 張。本益比 20.66、股價淨值比 7.52、殖利率 1.08%（證交所 11/21）。台積電（2330） 近 30 天 3 集 Podcast 提及：2 看多 · 1 中立 · 0 看空。'), `stock description is live data: ${stock.description}`);
+  for (const needle of ['<h2>股價</h2>', '11/21 收盤 1,450.00 元', '近一年最高 1,520.00、最低 980.00。', '本益比 20.66、股價淨值比 7.52、殖利率 1.08%（證交所 11/21）']) {
+    assert.ok(stockPage.includes(needle), `stock body missing price fact ${needle}`);
+  }
+  assert.equal(stock.url, `${ORIGIN}/stock/2330`);
+  // Less than a year of stored bars (00981A starts 2026-09-18): say from when, not 近一年.
+  assert.equal(rangeSentence({ ...QUOTE, range_from: '2026-09-18' }), '2026/9/18 以來最高 1,520.00、最低 980.00。');
+  // A bare code canonicalizes to the listing the API resolved it to.
+  {
+    const alias = await metaFor('/stock/981A', ORIGIN, API);
+    assert.equal(alias.url, `${ORIGIN}/stock/00981A`);
+    assert.ok(alias.title.startsWith('台積電（00981A）'), `alias is named by its listing: ${alias.title}`);
+  }
+  {
+    // No bars (a private company, a foreign code we do not price): the old template,
+    // and no ratios promised in the title.
+    const inner = globalThis.fetch;
+    globalThis.fetch = async (url) => (String(url).includes('/quote') ? new Response('', { status: 404 }) : inner(url));
+    const bare = await metaFor('/stock/OPENAI', ORIGIN, API);
+    assert.equal(bare.title, 'OPENAI股價走勢 · Podcast 觀點');
+    assert.ok(!renderPage(bare).includes('<h2>股價</h2>'), 'no price section without a quote');
+    globalThis.fetch = inner;
+  }
   assert.ok(stock.description.length <= 160, 'stock description fits a snippet');
 
-  // Paywall: 觀點 from the last week are members-only on the page, so serving them
-  // to a crawler would be cloaking. The tally still counts every mention (the page
-  // shows that total to everyone) — only the readable rows are cut.
-  // (The shows' NAMES do appear: 誰在談 counts every mention per show, as the page's
-  // tile does for everyone. A count is not the gated text.)
-  for (const gated of ['href="/episode/e1"', '台積電是 AI 供應鏈核心持股', 'href="/episode/e4"', '長期看好。']) {
-    assert.ok(!stockPage.includes(gated), `paywalled mention leaked to the crawler body: ${gated}`);
-  }
-  assert.ok(stock.description.includes('最近：財經一路發'), `description quotes the newest FREE mention: ${stock.description}`);
-  // e2/e3 are older than the paywall window, so they stay indexable; e1 (1 day) and
-  // e4 (2 days) are members-only and must NOT reach a crawler — see the gated
-  // assertions below.
-  for (const needle of ['<h2>Podcast 觀點</h2>', 'href="/episode/e2"', 'href="/episode/e3"', 'href="/podcaster/%E8%B2%A1%E7%B6%93%E4%B8%80%E8%B7%AF%E7%99%BC"', 'href="/sector/sector_mlcc"', '看空']) {
+  // Every 觀點 in the 90-day window is free on the page, so the crawler body carries all
+  // of them, newest first, and the description quotes the newest one.
+  assert.ok(stock.description.includes('最近：Gooaye'), `description quotes the newest mention: ${stock.description}`);
+  for (const needle of ['<h2>Podcast 觀點</h2>', 'href="/episode/e1"', '台積電是 AI 供應鏈核心持股', 'href="/episode/e4"', '長期看好。', 'href="/episode/e2"', 'href="/episode/e3"', 'href="/podcaster/%E8%B2%A1%E7%B6%93%E4%B8%80%E8%B7%AF%E7%99%BC"', 'href="/sector/sector_mlcc"', '看空']) {
     assert.ok(stockPage.includes(needle), `stock body missing ${needle}`);
   }
   // The page's own numbers reach the crawler as text, not only the shows' thesis lines.
@@ -275,17 +344,16 @@ try {
   }
   assert.ok(!stockPage.includes('近 60 個交易日'), 'no 60-session line from 20 sessions of data');
   assert.deepEqual(ldTypes(stock), ['BreadcrumbList']);
-  // Indexability follows what the body carries: free 觀點, not total mentions. This
-  // fixture has four mentions but only two a non-member can read — a thin page.
-  assert.equal(stock.noindex, true, 'two readable 觀點 is below the floor');
+  // Indexability follows what the body carries: this fixture has four 觀點, all readable.
+  assert.equal(stock.noindex, false, 'four readable 觀點 is indexable');
   assert.equal(stockNoindex(MIN_STOCK_INSIGHTS), false);
   assert.equal(stockNoindex(MIN_STOCK_INSIGHTS - 1), true);
   assert.equal(stockNoindex(0), true);
   {
     const inner = globalThis.fetch;
-    const more = [...INSIGHTS, { ...INSIGHTS[1], episode_id: 'e5', podcast_launch_time: daysAgo(20) }];
-    globalThis.fetch = async (url) => (String(url).includes('/api/ticker-insights/by-ticker/') ? json(more) : inner(url));
-    assert.equal((await metaFor('/stock/2330', ORIGIN, API)).noindex, false, 'three readable 觀點 is indexable');
+    const two = INSIGHTS.slice(0, 2);
+    globalThis.fetch = async (url) => (String(url).includes('/api/ticker-insights/by-ticker/') ? json(two) : inner(url));
+    assert.equal((await metaFor('/stock/2330', ORIGIN, API)).noindex, true, 'two 觀點 is below the floor');
     // A failed insights fetch is unknown, not thin — do not noindex a page on an API blip.
     globalThis.fetch = async (url) => (String(url).includes('/api/ticker-insights/by-ticker/') ? new Response('', { status: 500 }) : inner(url));
     assert.equal((await metaFor('/stock/2330', ORIGIN, API)).noindex, false, 'insights fetch failure stays indexable');
@@ -298,8 +366,9 @@ try {
     return fetchWithEmptyInsights(url);
   })(globalThis.fetch);
   const quiet = await metaFor('/stock/9999', ORIGIN, API);
-  assert.ok(quiet.description.startsWith('查看 台積電（9999） 的即時股價走勢'), `quiet ticker keeps the template: ${quiet.description}`);
-  assert.ok(!renderPage(quiet).includes('Podcast 觀點'), 'quiet ticker renders no empty insight section');
+  assert.ok(quiet.description.includes('查看 台積電（9999） 的股價走勢'), `quiet ticker keeps the template: ${quiet.description}`);
+  // The title now says Podcast 觀點; the check is for the section heading.
+  assert.ok(!renderPage(quiet).includes('<h2>Podcast 觀點</h2>'), 'quiet ticker renders no empty insight section');
   assert.equal(quiet.noindex, true, 'a ticker with nothing to read is not offered to Google');
 
   const sector = await metaFor('/sector/sector_mlcc', ORIGIN, API);
@@ -326,6 +395,53 @@ try {
   assert.equal(slow.description, '題材描述。');
   assert.ok(!renderPage(slow).includes('<h2>'), 'no empty sections when the enrichment is missing');
   assert.equal(await metaFor('/sector/sector_unknown', ORIGIN, API), null, 'unknown sector still resolves nothing');
+
+  // Episodes outside the release window: the API says 404, so the page must too —
+  // 1,089 of them were served as 200 empty shells (Search Console, 2026-10-15).
+  // Anything else (a 5xx, a timeout) is not proof the episode is gone.
+  {
+    const inner = globalThis.fetch;
+    const episodeStatus = (status) => async (url) => {
+      const u = String(url);
+      if (/\/api\/episodes\/[^/]+$/.test(u)) return new Response('{"detail":"Not Found"}', { status });
+      return inner(url);
+    };
+    globalThis.fetch = episodeStatus(404);
+    assert.deepEqual(await metaFor('/episode/out_of_window', ORIGIN, API), { notFound: true }, 'API 404 → notFound');
+    globalThis.fetch = episodeStatus(503);
+    assert.equal(await metaFor('/episode/abc123', ORIGIN, API), null, 'API 5xx → untouched page, not a 404');
+
+    // End to end through the Pages Function: a crawler gets 404 + noindex with the SPA
+    // body; a person gets the SPA untouched (it renders its own 找不到 message).
+    globalThis.fetch = episodeStatus(404);
+    const shell = () => new Response('<html><head><title>聽播客 TinBoker</title></head><body><div id="root"></div></body></html>',
+      { status: 200, headers: { 'content-type': 'text/html' } });
+    const call = (ua) => mw.onRequest({
+      request: new Request(`${ORIGIN}/episode/out_of_window`, { headers: { 'user-agent': ua } }),
+      next: async () => shell(),
+      env: { API_ORIGIN: API },
+    });
+    const bot = await call('Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)');
+    assert.equal(bot.status, 404, 'crawler gets a 404 for an out-of-window episode');
+    assert.equal(bot.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.ok((await bot.text()).includes('id="root"'), 'the SPA body is still served');
+    // Search Console's "Test live URL" fetches as Google-InspectionTool; it must see what
+    // Googlebot sees, or the live test reports 200 for pages Googlebot gets as 404.
+    const inspect = await call('Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36 (compatible; Google-InspectionTool/1.0;)');
+    assert.equal(inspect.status, 404, 'Search Console live test sees the crawler 404');
+    const person = await call('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140 Safari/537.36');
+    assert.equal(person.status, 200, 'people are not given a 404 page by the edge');
+
+    // A missing hashed bundle is a 404, never the SPA shell (the service worker would
+    // precache that HTML as the JS bundle); a present one passes through untouched.
+    const asset = (next) => mw.onRequest({ request: new Request(`${ORIGIN}/assets/index-gone.js`), next, env: { API_ORIGIN: API } });
+    const missing = await asset(async () => shell());
+    assert.equal(missing.status, 404, 'missing /assets/* is a 404, not the SPA shell');
+    assert.equal(missing.headers.get('cache-control'), 'no-store');
+    const js = new Response('export {}', { status: 200, headers: { 'content-type': 'application/javascript' } });
+    assert.equal(await asset(async () => js), js, 'a real bundle passes through');
+    globalThis.fetch = inner;
+  }
 
   const podcaster = await metaFor('/podcaster/Gooaye%20%E8%82%A1%E7%99%8C', ORIGIN, API);
   const podPage = renderPage(podcaster);

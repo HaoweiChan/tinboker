@@ -142,6 +142,7 @@ _IDLE_IN_TRANSACTION_TIMEOUT_MS = 300_000
 
 # Columns added to tables that pre-date them: (table, column, type).
 _PG_BOOT_COLUMNS: list[tuple[str, str, str]] = [
+    ("promo_drafts", "news_source", "JSON"),
     # Billing PR 3b.
     ("subscriptions", "paid_until", "TIMESTAMPTZ"),
     ("subscriptions", "promo_code", "VARCHAR(32)"),
@@ -193,6 +194,8 @@ _PG_BOOT_COLUMNS: list[tuple[str, str, str]] = [
     # Picks swiped away in 走勢. Pre-existing rows get '[]', not NULL — every
     # reader treats this as a list and create_all won't backfill a default.
     ("users", "dismissed_picks", "JSONB NOT NULL DEFAULT '[]'::jsonb"),
+    # Cards kept in 我的清單 (走勢). Same shape and same reason for the default.
+    ("users", "saved_picks", "JSONB NOT NULL DEFAULT '[]'::jsonb"),
 ]
 
 
@@ -408,6 +411,10 @@ def create_all_tables():
             )
     elif engine.dialect.name == "sqlite":
         with engine.begin() as conn:
+            cols = {r[1] for r in conn.execute(text("PRAGMA table_info(promo_drafts)"))}
+            if cols and "news_source" not in cols:
+                conn.execute(text("ALTER TABLE promo_drafts ADD COLUMN news_source JSON"))
+        with engine.begin() as conn:
             billing_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(subscriptions)"))}
             if "paid_until" not in billing_cols:
                 conn.execute(text("ALTER TABLE subscriptions ADD COLUMN paid_until TIMESTAMP"))
@@ -436,6 +443,9 @@ def create_all_tables():
             u_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)"))}
             if u_cols and "dismissed_picks" not in u_cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN dismissed_picks JSON"))
+                conn.commit()
+            if u_cols and "saved_picks" not in u_cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN saved_picks JSON"))
                 conn.commit()
             tr_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(tag_registry)"))}
             if tr_cols and "kind" not in tr_cols:

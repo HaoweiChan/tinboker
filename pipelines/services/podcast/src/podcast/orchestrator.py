@@ -12,7 +12,11 @@ from typing import Dict, List, Optional
 from src.pipeline import EpisodeProcessor, PipelineConfig
 from src.pipeline.reconcile import reconcile_show_released_at_ms
 from src.pipeline.steps import initialize_services
-from src.pipeline.utils import required_artifact_urls, retain_episode_audio
+from src.pipeline.utils import (
+    required_artifact_urls,
+    required_episode_artifact_urls,
+    retain_episode_audio,
+)
 
 from .firestore_reprocessor import process_firestore_episode
 
@@ -453,6 +457,15 @@ def _process_single_podcast(
             episodes = kept
 
         if fill_limit:
+            # The scheduled ingest runs --fill-limit on every tick. Without the source's
+            # recency window it walks each feed backwards until it runs dry: CNBC's
+            # 2,244-episode feed was being summarized 16/day back toward 2017, every one
+            # retracted on arrival (outside the release window). A deliberate backfill
+            # passes --since, which opts out of the window.
+            if lookback_days and not since:
+                episodes = _select_recent_episodes(
+                    episodes, lookback_days=lookback_days, max_episodes=None, legacy_limit=None,
+                )
             episodes = _filter_unprocessed_episodes(
                 episodes, name, max_episodes or limit, service_container,
                 required_urls=lambda episode: required_artifact_urls(
@@ -626,6 +639,8 @@ def _filter_unprocessed_episodes(
                     episode_number=episode.get("episodeNumber"),
                 )
             required = required_urls(episode) if callable(required_urls) else (required_urls or required_artifact_urls())
+            if existing:
+                required = required_episode_artifact_urls(existing, default=required)
             if existing and all(existing.get(f) for f in required):
                 continue
         non_processed.append(episode)

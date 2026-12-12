@@ -40,6 +40,13 @@ python main.py --config podcasts_tw.json --show "Gooaye 股癌" \
 that set from the mode. Without it a transcript-only episode reads as unprocessed
 forever and is re-downloaded and re-transcribed on every run.
 
+For an explicitly authorized no-audio regen, `commit_regen(...,
+allow_missing_audio=True)` records a versioned per-episode completion policy. It is
+accepted only when all five required regen roles completed, the stored transcript and
+regenerated summary artifact exist, and `render_cards=False`; it treats the absent MP3
+and summary image as intentional. The default remains `False`, and ordinary episodes
+without this exact policy still require the normal artifact set.
+
 ### Disk
 
 The media tree is 105 GB of a 251 GB disk with 108 GB free, and **103 GB of it is
@@ -136,11 +143,15 @@ document that reports no error**: the old inline summary still renders, while
 `related_tickers`, `tags` and `sector_exposures` have been replaced by the pipeline's.
 Observed on 股癌 EP127 — a body linking 40 tickers next to a `related_tickers` list of 11.
 
-If you do need to move an episode from one path to the other, clear the regen-only inline
-fields (`summary_content`, `events_markdown`, `marp_markdown`, `ticker_marp_markdown`) so
-the surviving `*_url` artifacts are what gets served. **When both paths have been run over
-one episode, the pipeline's output is the one that stands** — the agent path only earns a
-commit once it has been shown to match the corpus.
+To move an existing episode to the pipeline, use `--rerun-from summarize --episode ID`.
+This path requires the existing transcript and retained audio, complete generated-role
+provenance, and successfully uploaded replacement artifacts. It then clears the six
+stored inline caches (`summary_content`, `events_markdown`, `marp_markdown`,
+`ticker_marp_markdown`, `sentences_markdown_content`, `ticker_insights_content`), clears
+obsolete derived-artifact links, and replaces the episode's ticker snapshot. It records
+the models used by the new pipeline run instead of retaining old Regen metadata.
+Do not clear the old content manually before generation. A failed completeness check
+must stop the conversion. Set `PODCAST_SOCIAL_ENABLED=false` for content-only repairs.
 
 ### Two things that fail silently
 
@@ -271,10 +282,11 @@ and skipped; neither the model nor the PUT is retried.
 Configure `TINBOKER_PLATFORM_API_URL` for the live theme taxonomy and API writes;
 `TINBOKER_ADMIN_API_URL` optionally overrides the write destination. Writes require
 `TINBOKER_WRITE_TOKEN`. The step is opt-in: it runs only when `THEME_VIEWS_EXTRACTOR_MODEL`
-is set, so it never rides the global `PIPELINE_LLM_MODEL` across the back-catalogue by
-accident (a per-role DB override still takes precedence once the env var enables it). OpenRouter models
-need `OPENROUTER_API_KEY`; local models use `LOCAL_LLM_BASE_URL` and, if required,
-`LOCAL_LLM_API_KEY`. The normal entry point bootstraps these from the existing environment.
+is set. Both units pin it: `podcast-api.service` (in `.github/workflows/pipelines-deploy.yml`),
+whose watcher processes new episodes, and the scheduled ingest unit
+(`deploy/tinboker-podcast-ingest.service`), which holds the model comparison behind the choice. In a normal run it also skips
+episodes released more than 90 days ago, so working through the back-catalogue does not
+extract themes for old episodes; the explicit re-run below ignores that limit.
 
 Re-run only this optional step for one stored episode (reads its transcript and summary,
 then replaces its views; no summary regeneration or episode/media writes):

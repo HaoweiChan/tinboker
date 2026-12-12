@@ -1,3 +1,4 @@
+import { SaveCheck } from '@/components/financial/SaveCheck';
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, ChevronUp, Play, Mic, Layers } from 'lucide-react';
@@ -7,6 +8,7 @@ import { normalizeSentiment, getSentimentDisplay } from '@/lib/sentiment';
 import { useStockColorMode } from '@/hooks/useStockTrendColor';
 import { formatDate } from '@/lib/date';
 import { cn } from '@/lib/utils';
+import { isCardBodyTap } from '@/lib/cardTap';
 import type { PickWindowReturns, TickerInsight } from '@/services/types';
 
 interface PickCardProps {
@@ -28,6 +30,9 @@ interface PickCardProps {
   /** All mentions collapsed into this card (newest-first, incl. the master). When
    *  length > 1, the card shows a "近期連續點名 N 次" badge + an occurrence timeline. */
   mentions?: TickerInsight[];
+  /** 我的清單 state and toggle; the corner check is hidden when no toggle is given. */
+  saved?: boolean;
+  onToggleSaved?: () => void;
   className?: string;
 }
 
@@ -53,6 +58,8 @@ export const PickCard: React.FC<PickCardProps> = ({
   shareUrl,
   onPlaySegment,
   mentions,
+  saved = false,
+  onToggleSaved,
   className,
 }) => {
   const navigate = useNavigate();
@@ -76,9 +83,13 @@ export const PickCard: React.FC<PickCardProps> = ({
   const canPlay = typeof onPlaySegment === 'function';
   const stockColorMode = useStockColorMode();
   const hasDetail = Boolean(pick.reasons?.length || pick.risks?.length);
+  const canExpand = hasDetail || Boolean(pick.bluf_thesis);
 
   return (
-    <Card className={cn('p-4', className)}>
+    <Card
+      className={cn('p-4', canExpand && 'cursor-pointer', className)}
+      onClick={canExpand ? (e) => { if (isCardBodyTap(e)) setExpanded((v) => !v); } : undefined}
+    >
       {/* Header: channel + ticker + sentiment + share */}
       <div className="flex items-start gap-3">
         <PodAvatar
@@ -93,7 +104,7 @@ export const PickCard: React.FC<PickCardProps> = ({
             <span className="text-xs text-muted-foreground truncate">{podcaster}</span>
             <span className="text-xs text-muted-foreground tabular-nums shrink-0">{dateLabel}</span>
           </div>
-          <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+          <div className="flex items-center gap-2 mt-0.5">
             <button
               type="button"
               onClick={() => navigate(`/stock/${encodeURIComponent(ticker)}`)}
@@ -101,18 +112,23 @@ export const PickCard: React.FC<PickCardProps> = ({
             >
               {ticker}
             </button>
-            {/* min-w-0 + a width cap: inside a wrapping flex row `truncate` alone never
-                engages, so a long US name (SPCX) wrapped onto its own clipped line. */}
-            {displayName && <span className="text-base text-foreground truncate min-w-0 max-w-[60%]">{displayName}</span>}
-            {sentiment && <SentimentChip sentiment={sentiment} />}
+            {/* Truncate long names to keep the ticker and sentiment on one line at their natural widths. */}
+            {displayName && <span className="text-base text-foreground truncate min-w-0">{displayName}</span>}
+            {sentiment && <SentimentChip sentiment={sentiment} className="shrink-0" />}
           </div>
 
         </div>
-        <ShareMenu
-          shareUrl={shareUrl}
-          shareTitle={`${podcaster} 看${sentiment === 'BEARISH' ? '空' : '多'} ${ticker}｜TinBoker`}
-          className="shrink-0"
-        />
+        {/* Actions, apart from the date: the bookmark, then the menu as the fixed right
+            anchor. 40px tap targets, overlapped and pulled up so the small icons sit on
+            the date's line about 16px apart. */}
+        <div className="-mr-2 -mt-2.5 flex shrink-0 items-center">
+          {onToggleSaved && <SaveCheck saved={saved} onToggle={onToggleSaved} />}
+          <ShareMenu
+            shareUrl={shareUrl}
+            shareTitle={`${podcaster} 看${sentiment === 'BEARISH' ? '空' : '多'} ${ticker}｜TinBoker`}
+            className={cn('h-10 w-10 shrink-0', onToggleSaved && '-ml-2')}
+          />
+        </div>
       </div>
 
       {/* Forward 7/30/90D returns. Windows that haven't come due are left OUT of the
@@ -180,17 +196,19 @@ export const PickCard: React.FC<PickCardProps> = ({
         </p>
       )}
 
-      {hasDetail || pick.bluf_thesis ? (
+      {/* The whole card is the tap target; the chevron only shows which way it goes
+          and keeps the toggle reachable from the keyboard. */}
+      {canExpand && (
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          className="flex items-center gap-1 text-xs text-accent-info mt-2 hover:underline"
+          aria-label={expanded ? '收合' : '展開'}
+          className="mx-auto mt-1 flex h-6 w-10 items-center justify-center rounded text-muted-foreground/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
         >
-          {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          {expanded ? '收合' : hasDetail ? '查看原因' : '看完整摘要'}
+          {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
         </button>
-      ) : null}
+      )}
 
       {expanded && (
         <div className="mt-3 pt-3 border-t border-border space-y-3">
@@ -212,7 +230,7 @@ export const PickCard: React.FC<PickCardProps> = ({
           type="button"
           onClick={() => setMentionsOpen((v) => !v)}
           aria-expanded={mentionsOpen}
-          className="inline-flex items-center gap-1 mt-2.5 rounded-full bg-muted border border-border px-2.5 py-1 text-xs font-semibold text-foreground/90 hover:text-foreground hover:border-foreground/30 transition-colors"
+          className="inline-flex items-center gap-1 mt-2.5 rounded-lg bg-muted border border-border px-2.5 py-1 text-xs font-semibold text-foreground/90 hover:text-foreground hover:border-foreground/30 transition-colors"
         >
           <Layers size={11} className="shrink-0" />
           近期連續點名 {repeatCount} 次
