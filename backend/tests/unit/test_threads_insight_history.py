@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,6 +10,7 @@ from src.services.threads_insights_service import (
     ThreadsInsightsService,
     _parse_metrics,
     _save_metric_snapshot,
+    _write_daily_cursor,
     history_sync_status,
     metric_snapshot_history,
 )
@@ -187,3 +188,22 @@ async def test_daily_sync_skips_replies_and_resumes_provider_cursor(temp_db, mon
         state = db.get(ThreadsInsightsSyncState, "account")
         assert state.daily_cursor is None and state.daily_window_since is None
     assert history_sync_status()["metric_snapshots"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,kept", [(400, None), (503, "stale-cursor")])
+async def test_daily_sync_drops_a_rejected_cursor_but_keeps_it_on_retryable_errors(
+    temp_db, monkeypatch, status, kept
+):
+    now = datetime.now(timezone.utc)
+    _write_daily_cursor("stale-cursor", now, now)
+    service = ThreadsInsightsService(access_token="token", user_id="account-1", api_base="https://graph.test")
+
+    async def fake_get(_client, _path, _params):
+        raise ThreadsAPIError("bad cursor", status)
+
+    monkeypatch.setattr(service, "_get", fake_get)
+    with pytest.raises(ThreadsAPIError):
+        await service.sync_recent_posts(limit=5)
+    with session_scope() as db:
+        assert db.get(ThreadsInsightsSyncState, "account").daily_cursor == kept

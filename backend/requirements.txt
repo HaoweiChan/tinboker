@@ -7,7 +7,7 @@ FinMind
 yfinance>=0.2.66
 curl_cffi>=0.10
 tqdm
-fastapi==0.104.1
+fastapi==0.109.2
 uvicorn[standard]==0.24.0
 google-cloud-storage>=2.18.2
 google-cloud-secret-manager>=2.16.0
@@ -16,6 +16,7 @@ pydantic==2.5.0
 pydantic-settings>=2.1.0
 python-multipart==0.0.6
 httpx==0.25.2
+anyio>=4.4,<5  # 3.x can leak a cancellation out of an httpx timeout, silently killing background loops
 requests>=2.31.0
 pandas>=2.0.0
 psycopg2-binary>=2.9.0
