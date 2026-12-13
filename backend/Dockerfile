@@ -1,6 +1,12 @@
 # TinBoker Backend Dockerfile
 FROM python:3.11-slim
 
+# Cap glibc malloc at 2 arenas. By default every thread (asyncio.to_thread pool,
+# background loops) may get its own 64MB arena, and fragmented arenas are never
+# returned to the OS: on 2026-12-08 prod held 38 arenas = ~1.9GB of its 3.3GB
+# footprint, and the three backends together pushed the VPS swap to 92%.
+ENV MALLOC_ARENA_MAX=2
+
 # Set working directory
 WORKDIR /app
 
