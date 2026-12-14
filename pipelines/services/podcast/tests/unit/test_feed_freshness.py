@@ -104,3 +104,52 @@ def test_isolate_feeds_and_do_not_serve_stale_results_on_error(monkeypatch):
     assert get.call_args_list[1].kwargs["headers"] == {}
     assert get.call_args_list[2].kwargs["headers"] == {"If-Modified-Since": stamp}
     assert get.call_args_list[-1].kwargs["headers"] == {}
+
+
+@pytest.mark.parametrize(
+    ("window", "since", "expected"),
+    [(None, None, ["new"]), (90, None, ["new", "old"]), (None, "2020-01-01", ["new", "old"])],
+)
+def test_scheduled_registry_respects_default_window(monkeypatch, tmp_path, window, since, expected):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from src.podcast import orchestrator
+
+    now = datetime.now(timezone.utc)
+    feed = [
+        {"title": title, "datePublished": (now - timedelta(days=age)).isoformat()}
+        for title, age in [("new", 2), ("old", 60)]
+    ]
+    show = {"name": "財報狗", "link": "https://example.com/list", "limit": 1}
+    if window:
+        show["lookback_days"] = window
+    monkeypatch.setattr(feed_source, "fetch_feed_episodes", lambda show: feed)
+    monkeypatch.setattr(orchestrator, "EpisodeProcessor", Mock())
+    select = Mock(return_value=[])
+    monkeypatch.setattr(orchestrator, "_filter_unprocessed_episodes", select)
+    assert orchestrator._process_single_podcast(
+        podcast=show,
+        config_file=tmp_path / "other.json",
+        rerun_from=None,
+        transcript_service="local",
+        use_file_mode=False,
+        reuse_existing_transcript=False,
+        fill_limit=True,
+        base_config=SimpleNamespace(temp_dir=tmp_path),
+        service_container=SimpleNamespace(firebase_service=None),
+        since=since,
+    )
+    assert [ep["title"] for ep in select.call_args.args[0]] == expected
+
+
+def test_scheduled_undated_feed_never_walks_the_full_archive():
+    from src.podcast.orchestrator import _select_recent_episodes
+
+    feed = [{"title": str(i)} for i in range(10)]
+    assert (
+        _select_recent_episodes(
+            feed, lookback_days=30, max_episodes=None, legacy_limit=None, undated_limit=2
+        )
+        == feed[:2]
+    )
