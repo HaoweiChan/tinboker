@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.service.episode_ingest_lock import episode_ingest_lock
+
 logger = logging.getLogger("watcher")
 
 
@@ -181,10 +183,11 @@ class EpisodeWatcher:
 
         self.status.processing_now.append(tag)
         try:
-            await asyncio.to_thread(
-                _run_pipeline_for_episode, show, episode
-            )
-            logger.info("Finished processing: %s", tag)
+            processed = await asyncio.to_thread(_run_pipeline_for_episode, show, episode)
+            if processed:
+                logger.info("Finished processing: %s", tag)
+            else:
+                logger.info("Deferred busy episode: %s", tag)
         except Exception:
             logger.exception("Pipeline failed for: %s", tag)
         finally:
@@ -286,8 +289,8 @@ def _is_fully_processed(episode: dict[str, Any], feed_episode: dict[str, Any] | 
 
 def _run_pipeline_for_episode(
     show: dict[str, Any], episode: dict[str, Any]
-) -> None:
-    """Run the full pipeline for a single episode (blocking)."""
+) -> bool:
+    """Run in the worker thread so cancellation cannot release a live worker's lock."""
     from src.pipeline import EpisodeProcessor, PipelineConfig
     from src.pipeline.steps import initialize_services
 
@@ -313,11 +316,14 @@ def _run_pipeline_for_episode(
         temp_dir=temp_dir,
     )
 
-    service_container = initialize_services(config)
-    processor = EpisodeProcessor(config, service_container)
-    success = processor.process_episode(episode)
-    if not success:
-        raise RuntimeError(f"Pipeline returned failure for [{name}] {episode.get('title')}")
+    with episode_ingest_lock(name, episode) as acquired:
+        if not acquired:
+            return False
+        service_container = initialize_services(config)
+        processor = EpisodeProcessor(config, service_container)
+        if not processor.process_episode(episode):
+            raise RuntimeError(f"Pipeline returned failure for [{name}] {episode.get('title')}")
+        return True
 
 
 def load_watcher_config() -> WatcherConfig:

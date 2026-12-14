@@ -27,8 +27,10 @@ downstream; ``duration``/``guid`` are carried for parity/debuggability.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Optional, Union
 from xml.etree import ElementTree as ET
 
@@ -114,6 +116,19 @@ def parse_rss_episodes(xml: Union[bytes, str]) -> list[dict]:
     return episodes
 
 
+@dataclass
+class _FeedCache:
+    # Replace validators and data together. A concurrent fetch can only reuse
+    # the snapshot that supplied its own request headers.
+    snapshot: tuple[dict[str, str], list[dict]] | None = None
+
+
+@lru_cache(maxsize=24)
+def _feed_cache(rss_url: str) -> _FeedCache:
+    """Bound memory for the long-lived watcher, keyed by exact feed URL."""
+    return _FeedCache()
+
+
 def fetch_episodes_from_rss(rss_url: str, *, timeout: int = 30) -> list[dict]:
     """Fetch and parse a podcast RSS feed. Returns ``[]`` on any error.
 
@@ -121,14 +136,34 @@ def fetch_episodes_from_rss(rss_url: str, *, timeout: int = 30) -> list[dict]:
     audio. The heavy download/transcribe/summarize work runs only after a caller
     decides an episode is new.
     """
+    cache = _feed_cache(rss_url)
+    previous = cache.snapshot
+    # Some publisher feeds exceed 20 MB. Always revalidate, never use a
+    # time-based freshness window that would delay a newly published episode.
+    headers = previous[0].copy() if previous else {}
     try:
-        resp = requests.get(rss_url, timeout=timeout, allow_redirects=True)
+        resp = requests.get(rss_url, headers=headers, timeout=timeout, allow_redirects=True)
+        if resp.status_code == 304:
+            return [ep.copy() for ep in previous[1]] if previous else []
         resp.raise_for_status()
     except requests.exceptions.RequestException as e:
         print(f"Error fetching RSS feed {rss_url}: {e}")
         return []
     try:
-        return parse_rss_episodes(resp.content)
+        episodes = parse_rss_episodes(resp.content)
     except ET.ParseError as e:
         print(f"Error parsing RSS feed {rss_url}: {e}")
         return []
+
+    validators = {}
+    if resp.headers.get("ETag"):
+        validators["If-None-Match"] = resp.headers["ETag"]
+    elif resp.headers.get("Last-Modified"):
+        validators["If-Modified-Since"] = resp.headers["Last-Modified"]
+    # Pipeline steps annotate their episode dicts. Keep only pristine parsed
+    # metadata and re-check the database on every poll, including 304s.
+    if episodes and validators and "no-store" not in resp.headers.get("Cache-Control", "").lower():
+        cache.snapshot = (validators, [ep.copy() for ep in episodes])
+    else:
+        cache.snapshot = None
+    return episodes

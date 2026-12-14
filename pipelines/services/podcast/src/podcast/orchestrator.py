@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import traceback
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -17,6 +18,7 @@ from src.pipeline.utils import (
     required_episode_artifact_urls,
     retain_episode_audio,
 )
+from src.service.episode_ingest_lock import episode_ingest_lock
 
 from .firestore_reprocessor import process_firestore_episode
 
@@ -457,6 +459,13 @@ def _process_single_podcast(
             episodes = kept
 
         if fill_limit:
+            if not since and lookback_days is None:
+                # The registry fallback omits windows. Use the show's bundled policy
+                # before searching a publisher's full archive for unfinished episodes.
+                defaults = load_podcasts_config(Path(__file__).resolve().parents[2] / "podcasts_tw.json")
+                lookback_days = next(
+                    (show.get("lookback_days") for show in defaults if show.get("name") == name), None
+                )
             # The scheduled ingest runs --fill-limit on every tick. Without the source's
             # recency window it walks each feed backwards until it runs dry: CNBC's
             # 2,244-episode feed was being summarized 16/day back toward 2017, every one
@@ -465,6 +474,7 @@ def _process_single_podcast(
             if lookback_days and not since:
                 episodes = _select_recent_episodes(
                     episodes, lookback_days=lookback_days, max_episodes=None, legacy_limit=None,
+                    undated_limit=max_episodes or limit,
                 )
             episodes = _filter_unprocessed_episodes(
                 episodes, name, max_episodes or limit, service_container,
@@ -510,8 +520,16 @@ def _process_single_podcast(
 
         successful = 0
         failed = 0
-        for i, api_episode_data in enumerate(episodes, 1):
-            success = processor.process_episode(api_episode_data)
+        deferred = 0
+        scheduled = fill_limit and not (rerun_from or reuse_existing_transcript or since)
+        for api_episode_data in episodes:
+            guard = episode_ingest_lock(name, api_episode_data) if scheduled else nullcontext(True)
+            with guard as acquired:
+                if not acquired:
+                    print(f"Deferred busy episode: [{name}] {api_episode_data.get('title')}")
+                    deferred += 1
+                    continue
+                success = processor.process_episode(api_episode_data)
             if success:
                 successful += 1
             else:
@@ -520,6 +538,8 @@ def _process_single_podcast(
         print(f"\nSummary for {name}:")
         print(f"  Successful: {successful}")
         print(f"  Failed: {failed}")
+        if deferred:
+            print(f"  Deferred: {deferred}")
         print(f"  Total: {len(episodes)}")
 
         # Self-heal released_at_ms for this show's already-ingested episodes
@@ -589,6 +609,7 @@ def _select_recent_episodes(
     lookback_days: Optional[int],
     max_episodes: Optional[int],
     legacy_limit: Optional[int],
+    undated_limit: Optional[int] = None,
 ) -> List[Dict]:
     """Select episodes by recency window, then cap.
 
@@ -603,6 +624,9 @@ def _select_recent_episodes(
         cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
         dated = [(ep, _parse_episode_date(ep.get("datePublished"))) for ep in episodes]
         if not any(dt is not None for _, dt in dated):
+            # Scheduled runs cap *unprocessed* items after selecting the window.
+            # Without dates only inspect the newest N, even if already processed.
+            cap = undated_limit or cap
             print(
                 f"Warning: no parseable datePublished on {len(episodes)} episode(s); "
                 f"falling back to count cap ({cap})"
