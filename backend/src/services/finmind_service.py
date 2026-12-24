@@ -9,7 +9,7 @@ This module provides a wrapper around the FinMind API with:
 
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 import requests
@@ -644,8 +644,8 @@ class FinMindAPIService:
             from_date: Start date (YYYY-MM-DD)
             to_date: End date (YYYY-MM-DD)
             limit: Maximum number of bars to return
-            strict: Raise FinMindAPIError when the request failed, instead of returning []
-                as if there were no bars
+            strict: Raise when the request failed or the response is malformed, instead of
+                returning [] as if there were no bars
             
         Returns:
             List of daily bar dicts with OHLCV data
@@ -664,23 +664,26 @@ class FinMindAPIService:
             }
             
             data = self._make_request(params)
-            if data is None and strict:
+            if strict and not isinstance((data or {}).get("data"), list):
                 raise FinMindAPIError(f"FinMind request failed for {ticker}")
             bars = []
             if data and data.get("data"):
                 df = pd.DataFrame(data["data"])
                 for _, row in df.head(limit).iterrows():
-                    # Convert date to timestamp
+                    # The trading date is what callers use. It must not depend on the host's
+                    # time zone, and a row without a valid one is not a bar.
+                    date_str = str(row.get("date", ""))
                     try:
-                        date_str = str(row.get("date", ""))
-                        dt = datetime.strptime(date_str, "%Y-%m-%d")
-                        timestamp = int(dt.timestamp() * 1000)
-                    except Exception:
-                        timestamp = int(datetime.now().timestamp() * 1000)
-                    
+                        dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        if strict:
+                            raise
+                        continue
+
                     bars.append({
                         "ticker": ticker,
-                        "timestamp": timestamp,
+                        "date": date_str,
+                        "timestamp": int(dt.timestamp() * 1000),
                         "open": float(row.get("open", 0)),
                         "high": float(row.get("max", 0)),
                         "low": float(row.get("min", 0)),

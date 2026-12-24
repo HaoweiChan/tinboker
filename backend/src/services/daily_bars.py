@@ -35,6 +35,9 @@ US_TAIL_DAYS = 14
 # The window's first day can fall on a weekend or a holiday run (Lunar New Year closes TW
 # for about a week), so a store "covers" a window whose first bar is at most this late.
 COVERAGE_SLACK_DAYS = 10
+# Longest run without a session inside a complete store. TW closes up to 12 days for Lunar
+# New Year, and every one-year window contains one.
+MAX_GAP_DAYS = 14
 
 
 def _day(d: str) -> datetime:
@@ -85,6 +88,16 @@ def aggregate(bars: List[Dict[str, Any]], timeframe: Optional[str]) -> List[Dict
 
 def covers(bars: List[Dict[str, Any]], from_date: str) -> bool:
     return bool(bars) and _day(bars[0]["date"]) <= _day(from_date) + timedelta(days=COVERAGE_SLACK_DAYS)
+
+
+def gapless(bars: List[Dict[str, Any]], from_date: str, to_date: str) -> bool:
+    """Whether the store holds the whole window, unlike ``covers``, which only checks its
+    start (the live chart always re-fetches the recent end).
+
+    ponytail: a hole shorter than MAX_GAP_DAYS goes unnoticed; compare against a trading
+    calendar if that ever matters."""
+    days = [_day(d) for d in (from_date, *(b["date"] for b in bars), to_date)]
+    return bool(bars) and all((b - a).days <= MAX_GAP_DAYS for a, b in zip(days, days[1:]))
 
 
 def fetch_from(bars: List[Dict[str, Any]], from_date: str, to_date: str, *, us: bool) -> str:

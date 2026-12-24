@@ -36,13 +36,6 @@ def _window(end: datetime, timeframe: Optional[str]) -> Tuple[str, str, int]:
     return (end - timedelta(days=days)).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"), days
 
 
-def _plain_bars(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """FinMind bars in the ``daily_bars`` shape."""
-    return [{"date": datetime.fromtimestamp(b["timestamp"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
-             "open": b.get("open"), "high": b.get("high"), "low": b.get("low"),
-             "close": b.get("close"), "volume": b.get("volume", 0)} for b in bars]
-
-
 class HistoryUnavailableError(Exception):
     """The upstream failed while fetching an older chart page. Not the end of history:
     the caller should try again later."""
@@ -145,7 +138,7 @@ class DataCollectionService:
         ponytail: a trading halt longer than the window reads as the end of history; walk
         back another window if a real ticker ever hits that.
         """
-        if timeframe in ("1H", "1Min"):
+        if timeframe == "1H":
             return None  # intraday views cover one session and are not paged
         tw = self._is_taiwan_stock(ticker)
         tz = timezone.utc if tw else _NEW_YORK
@@ -155,18 +148,18 @@ class DataCollectionService:
         except Exception as e:
             logger.warning(f"Stored bars unavailable for {ticker}: {e}")
             bars = []
-        # Weekly/monthly pages take whatever the store has, like their first page.
-        enough = daily_bars.covers(bars, from_date) or (bars and timeframe in ("1W", "1M"))
-        if not enough and (tw or _looks_us(ticker)):  # nobody serves other markets
+        # The next page starts before this one's first bar, so a hole here is never filled.
+        if not daily_bars.gapless(bars, from_date, to_date) and (tw or _looks_us(ticker)):  # nobody serves other markets
             try:
                 if tw:
-                    fetched = _plain_bars(self.finmind_service.get_daily_aggregates(
-                        ticker, from_date=from_date, to_date=to_date, limit=days + 50, strict=True))
+                    fetched = self.finmind_service.get_daily_aggregates(
+                        ticker, from_date=from_date, to_date=to_date, limit=days + 50, strict=True)
                 else:
                     fetched = daily_bars.fetch_us_bars(self.massive_service.client, ticker, from_date, to_date, days + 50)
             except Exception as e:
-                # The plan only reaches back so far; past that Massive refuses every request.
-                if "NOT_AUTHORIZED" not in str(e):
+                # The plan only reaches back so far; past that Massive refuses every request
+                # with this message. Any other refusal (a bad key, say) is a failure.
+                if tw or not ("NOT_AUTHORIZED" in str(e) and "data timeframe" in str(e)):
                     raise HistoryUnavailableError(f"{ticker} bars before {to_date}: {e}") from e
                 fetched = []
             bars = daily_bars.merge(bars, fetched)
@@ -353,8 +346,8 @@ class DataCollectionService:
             stored = []
         start = daily_bars.fetch_from(stored, from_date, to_date, us=False)
         try:
-            fetched = _plain_bars(self.finmind_service.get_daily_aggregates(
-                ticker, from_date=start, to_date=to_date, limit=min(days + 50, 50000)))
+            fetched = self.finmind_service.get_daily_aggregates(
+                ticker, from_date=start, to_date=to_date, limit=min(days + 50, 50000))
         except Exception as e:
             if not daily_bars.covers(stored, from_date):
                 raise

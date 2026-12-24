@@ -291,6 +291,7 @@ async def test_period_chart_uses_partial_daily_store_without_provider_calls(monk
 def test_stored_period_pagination_uses_exclusive_market_date(monkeypatch):
     svc, massive, _ = _service()
     read = Mock(return_value=_bars("2026-01-02", 1))
+    massive.client.list_aggs.return_value = []
     monkeypatch.setattr(daily_bars, "read_bars", read)
     monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
     before = int(datetime(2026, 1, 5, tzinfo=daily_bars_ny()).timestamp() * 1000)
@@ -298,7 +299,6 @@ def test_stored_period_pagination_uses_exclusive_market_date(monkeypatch):
     assert stock is not None
     assert read.call_args.args[2] == "2026-01-04"
     assert stock.stock_price_history.day[0].date == "2025-12-29"
-    assert massive.mock_calls == []
 
 
 @pytest.mark.parametrize("timeframe", ["1W", "1M"])
@@ -384,6 +384,61 @@ def test_past_the_massive_plan_window_is_the_end_of_history(empty_store):
     assert svc.collect_stock_data("NVDA", timeframe="1D", before=_ms("2024-12-24", daily_bars_ny())) is None
 
 
+@pytest.mark.parametrize("stored", [
+    [("2024-05-28", 1)],                       # only the far end: 2330 on review of #1040
+    [("2024-05-28", 100), ("2025-04-01", 56)],  # a hole in the middle
+    [("2025-04-01", 56)],                      # only the recent end
+])
+def test_a_store_with_a_hole_is_filled_by_one_request(monkeypatch, stored):
+    svc, _, finmind = _service()
+    held = [bar for start, n in stored for bar in _bars(start, n)]
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: held)
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+    finmind.get_daily_aggregates.return_value = _bars("2024-05-28", 364)
+    stock = svc.collect_stock_data("2330", timeframe="1D", before=_ms("2025-05-27", timezone.utc))
+    days = [b.date for b in stock.stock_price_history.day]
+    assert (len(days), days[0], days[-1]) == (364, "2024-05-28", "2025-05-26")
+    finmind.get_daily_aggregates.assert_called_once()
+
+
+def test_gapless_allows_the_longest_market_closure():
+    # TW 2026: closed after 02-11, open again on 02-23
+    bars = _bars("2026-01-05", 38) + _bars("2026-02-23", 30)
+    assert bars[37]["date"] == "2026-02-11"
+    assert daily_bars.gapless(bars, "2026-01-02", "2026-03-26")
+    assert not daily_bars.gapless(bars, "2026-01-02", "2026-05-01")
+    assert not daily_bars.gapless([], "2026-01-02", "2026-01-05")
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Taipei", "America/New_York"])
+def test_tw_page_keeps_the_trading_date_in_any_host_time_zone(monkeypatch, empty_store, zone):
+    import time
+
+    finmind = FinMindAPIService.__new__(FinMindAPIService)
+    row = {"date": "2025-05-26", "open": 1, "max": 2, "min": 1, "close": 2, "Trading_Volume": 5}
+    monkeypatch.setattr(finmind, "_make_request", lambda params: {"status": 200, "data": [row]}, raising=False)
+    svc = DataCollectionService(massive_service=Mock(), finmind_service=finmind)
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        page = svc.collect_stock_data("2330", timeframe="1D", before=1748304000000)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    bar = page.stock_price_history.day[0]
+    assert (bar.date, bar.timestamp) == ("2025-05-26", _ms("2025-05-26", timezone.utc))
+
+
+def test_other_refusals_are_not_the_end_of_history(empty_store):
+    svc, massive, finmind = _service()
+    denied = RuntimeError('{"status":"NOT_AUTHORIZED","message":"Unknown API Key"}')
+    massive.client.list_aggs.side_effect = denied
+    finmind.get_daily_aggregates.side_effect = denied
+    for ticker in ("NVDA", "2330"):
+        with pytest.raises(HistoryUnavailableError):
+            svc.collect_stock_data(ticker, timeframe="1D", before=1748736000000)
+
+
 def test_upstream_failure_is_not_the_end_of_history(empty_store):
     svc, massive, finmind = _service()
     massive.client.list_aggs.side_effect = MassiveAPIError("Massive minute budget spent")
@@ -406,6 +461,12 @@ def test_finmind_strict_tells_a_failed_request_from_an_empty_one(monkeypatch):
     assert svc.get_daily_aggregates("2330") == []
     with pytest.raises(FinMindAPIError):
         svc.get_daily_aggregates("2330", strict=True)
+    for malformed in ({"status": 200, "data": None}, {"status": 200},
+                      {"status": 200, "data": [{"date": "not-a-date", "close": 1}]}):
+        monkeypatch.setattr(svc, "_make_request", lambda params: malformed, raising=False)
+        assert svc.get_daily_aggregates("2330") == []
+        with pytest.raises((FinMindAPIError, ValueError)):
+            svc.get_daily_aggregates("2330", strict=True)
     monkeypatch.setattr(svc, "_make_request", lambda params: {"status": 200, "data": []}, raising=False)
     assert svc.get_daily_aggregates("2330", strict=True) == []
 
