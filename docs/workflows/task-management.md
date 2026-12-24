@@ -26,11 +26,9 @@ When starting work:
 8. Update the task notes in `TODO.md`.
 9. Add the PR link to the task metadata if available.
 10. Change the task to `status: review` when ready.
-11. Run the sync script if GitHub mirrors should be updated:
-    ```bash
-    python scripts/sync_todo_to_github.py
-    ```
-    Do not manually edit GitHub Project fields unless the sync script fails.
+11. Leave GitHub mirrors alone. **Do not run `scripts/sync_todo_to_github.py` while the
+    project is in maintenance mode** (see the top of `TODO.md`): it opens a new issue for
+    every task without a `github_issue`, including finished ones.
 
 ## Task metadata format
 
@@ -59,7 +57,8 @@ Valid `type`: `feature`, `bug`, `refactor`, `experiment`, `content`, `infra`, `d
 
 ## GitHub sync rule
 
-The sync script may create or update GitHub Issues and add them to GitHub Projects.
+Suspended in maintenance mode (step 11 above). Outside it, the sync script may create or
+update GitHub Issues and add them to GitHub Projects.
 Agents should not create duplicate issues manually — before creating GitHub items, check
 whether `github_issue` and `github_project_item` already exist in the task metadata.
 
