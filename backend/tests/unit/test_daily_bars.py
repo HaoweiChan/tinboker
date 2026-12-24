@@ -437,6 +437,17 @@ def test_tw_page_keeps_the_trading_date_in_any_host_time_zone(monkeypatch, empty
     assert (bar.date, bar.timestamp) == ("2025-05-26", _ms("2025-05-26", timezone.utc))
 
 
+@pytest.mark.parametrize("stamp_tz", ["America/New_York", "UTC"])
+@pytest.mark.parametrize("day", ["2026-07-06", "2026-12-07"])  # Mondays, summer and winter time
+def test_us_bar_keeps_its_session_date_however_massive_stamps_midnight(stamp_tz, day):
+    # From 2026-12-07 every US bar was dated a day early: NVDA had bars on three Sundays.
+    from zoneinfo import ZoneInfo
+
+    agg = SimpleNamespace(timestamp=_ms(day, ZoneInfo(stamp_tz)), open=1, high=1, low=1, close=1, volume=1)
+    client = Mock(**{"list_aggs.return_value": [agg]})
+    assert [b["date"] for b in daily_bars.fetch_us_bars(client, "NVDA", day, day, 1)] == [day]
+
+
 def test_other_refusals_are_not_the_end_of_history(empty_store):
     svc, massive, finmind = _service()
     denied = RuntimeError('{"status":"NOT_AUTHORIZED","message":"Unknown API Key"}')
