@@ -155,7 +155,12 @@ class DataCollectionService:
                     fetched = self.finmind_service.get_daily_aggregates(
                         ticker, from_date=from_date, to_date=to_date, limit=days + 50, strict=True)
                 else:
-                    fetched = daily_bars.fetch_us_bars(self.massive_service.client, ticker, from_date, to_date, days + 50)
+                    fetched = daily_bars.fetch_us_bars(self.massive_service.client, ticker, from_date, to_date, days + 50,
+                                                       strict=True)
+                in_window = [b for b in fetched if from_date <= b["date"] <= to_date]
+                if fetched and not in_window:
+                    raise ValueError(f"no bar inside {from_date}..{to_date}")
+                fetched = in_window
             except Exception as e:
                 # The plan only reaches back so far; past that Massive refuses every request
                 # with this message. Any other refusal (a bad key, say) is a failure.

@@ -8,6 +8,7 @@ This module provides a wrapper around the FinMind API with:
 """
 
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
@@ -671,23 +672,28 @@ class FinMindAPIService:
                 df = pd.DataFrame(data["data"])
                 for _, row in df.head(limit).iterrows():
                     # The trading date is what callers use. It must not depend on the host's
-                    # time zone, and a row without a valid one is not a bar.
+                    # time zone, and a row without a valid one, or without prices, is not a bar.
                     date_str = str(row.get("date", ""))
                     try:
                         dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                    except ValueError:
+                        prices = [float(row[k]) for k in ("open", "max", "min", "close")]
+                        if not all(map(math.isfinite, prices)):
+                            raise ValueError(f"{ticker} has no price on {date_str}")
+                    except (KeyError, TypeError, ValueError):
                         if strict:
                             raise
                         continue
+                    if not prices[3]:
+                        continue  # FinMind reports a session without a closing price as all zeros
 
                     bars.append({
                         "ticker": ticker,
                         "date": date_str,
                         "timestamp": int(dt.timestamp() * 1000),
-                        "open": float(row.get("open", 0)),
-                        "high": float(row.get("max", 0)),
-                        "low": float(row.get("min", 0)),
-                        "close": float(row.get("close", 0)),
+                        "open": prices[0],
+                        "high": prices[1],
+                        "low": prices[2],
+                        "close": prices[3],
                         "volume": int(row.get("Trading_Volume", 0)),
                         "vwap": None,
                         "transactions": None,

@@ -18,6 +18,7 @@ Sync on purpose: callers already run inside ``run_in_executor``.
 """
 
 import asyncio
+import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
@@ -158,14 +159,33 @@ def display_name(ticker: str) -> Optional[str]:
 _NEW_YORK = ZoneInfo("America/New_York")
 
 
-def fetch_us_bars(client: Any, ticker: str, from_date: str, to_date: str, limit: int) -> List[Dict[str, Any]]:
+def _checked_aggs(resp: Any) -> List[Any]:
+    """The bars in a raw Massive response; raises unless it is a complete, successful one.
+    The SDK's own iterator ends quietly on an error body or bad JSON sent with a 200."""
+    from massive.rest.models import Agg
+
+    body = json.loads(resp.data)
+    results = body.get("results") or []
+    if (body.get("status") not in ("OK", "DELAYED") or body.get("next_url")
+            or (not results and body.get("resultsCount"))):
+        raise ValueError(f"Unusable Massive response: {str(body)[:300]}")
+    aggs = [Agg.from_dict(r) for r in results]
+    if not all(isinstance(p, (int, float)) for a in aggs for p in (a.open, a.high, a.low, a.close)):
+        raise ValueError("Massive bar without a price")
+    return aggs
+
+
+def fetch_us_bars(client: Any, ticker: str, from_date: str, to_date: str, limit: int,
+                  strict: bool = False) -> List[Dict[str, Any]]:
     """Daily bars from Massive as plain dicts, dated in New York (Massive stamps a daily
-    bar at the session's local midnight)."""
+    bar at the session's local midnight). ``strict`` raises on a response that is not a
+    complete, successful one, where the SDK would report no bars."""
+    query = dict(ticker=ticker, multiplier=1, timespan="day", from_=from_date, to=to_date, limit=limit)
     return [
         {"date": datetime.fromtimestamp(a.timestamp / 1000, tz=_NEW_YORK).strftime("%Y-%m-%d"),
          "open": a.open, "high": a.high, "low": a.low, "close": a.close,
          "volume": int(getattr(a, "volume", 0) or 0)}
-        for a in client.list_aggs(ticker=ticker, multiplier=1, timespan="day", from_=from_date, to=to_date, limit=limit)
+        for a in (_checked_aggs(client.list_aggs(**query, raw=True)) if strict else client.list_aggs(**query))
     ]
 
 
