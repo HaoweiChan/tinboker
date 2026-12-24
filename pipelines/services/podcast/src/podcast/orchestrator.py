@@ -414,7 +414,9 @@ def _process_single_podcast(
     # show on every scheduled run. Guarding here covers all three sources of this dict
     # (platform API, Postgres registry, JSON config).
     limit = podcast.get("limit") or 2
-    lookback_days = podcast.get("lookback_days")
+    # --since is a deliberate backfill: its floor replaces the rolling window, which would
+    # otherwise drop the very episodes it asks for. The count cap still applies.
+    lookback_days = None if since else podcast.get("lookback_days")
     max_episodes = podcast.get("max_episodes")
     spotify_show_link = podcast.get("spotify_show_link")
     transcript_option = podcast.get("transcript_option", {})
@@ -459,19 +461,14 @@ def _process_single_podcast(
             episodes = kept
 
         if fill_limit:
-            if not since and lookback_days is None:
-                # The registry fallback omits windows. Use the show's bundled policy
-                # before searching a publisher's full archive for unfinished episodes.
-                defaults = load_podcasts_config(Path(__file__).resolve().parents[2] / "podcasts_tw.json")
-                lookback_days = next(
-                    (show.get("lookback_days") for show in defaults if show.get("name") == name), None
-                )
+            if not since:
+                lookback_days = _lookback_days(podcast)
             # The scheduled ingest runs --fill-limit on every tick. Without the source's
             # recency window it walks each feed backwards until it runs dry: CNBC's
             # 2,244-episode feed was being summarized 16/day back toward 2017, every one
             # retracted on arrival (outside the release window). A deliberate backfill
             # passes --since, which opts out of the window.
-            if lookback_days and not since:
+            if lookback_days:
                 episodes = _select_recent_episodes(
                     episodes, lookback_days=lookback_days, max_episodes=None, legacy_limit=None,
                     undated_limit=max_episodes or limit,
@@ -601,6 +598,18 @@ def _apply_backfill_floor(episodes: List[Dict], since: str) -> List[Dict]:
         ep for ep in episodes
         if (_parse_episode_date(ep.get("datePublished")) or floor) >= floor
     ]
+
+
+def _lookback_days(podcast: Dict) -> Optional[int]:
+    """The show's recency window in days, or None for no window.
+
+    The registry fallback omits windows. Use the show's bundled policy then, before
+    searching a publisher's full archive for unfinished episodes.
+    """
+    if podcast.get("lookback_days") is not None:
+        return podcast["lookback_days"]
+    defaults = load_podcasts_config(Path(__file__).resolve().parents[2] / "podcasts_tw.json")
+    return next((s.get("lookback_days") for s in defaults if s.get("name") == podcast.get("name")), None)
 
 
 def _select_recent_episodes(

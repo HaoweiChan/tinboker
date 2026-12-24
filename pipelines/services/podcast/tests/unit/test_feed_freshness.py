@@ -1,6 +1,7 @@
 """Publisher feeds should discover new episodes without replaying a large archive."""
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -153,3 +154,66 @@ def test_scheduled_undated_feed_never_walks_the_full_archive():
         )
         == feed[:2]
     )
+
+
+def _aged_feed(*ages):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    return [
+        {"title": f"{age}d", "datePublished": (now - timedelta(days=age)).isoformat()} for age in ages
+    ]
+
+
+@pytest.mark.parametrize("fill_limit", [True, False])
+@pytest.mark.parametrize("since_days, cap, expected", [(90, 10, ["2d", "60d"]), (90, 1, ["2d"]), (None, 10, ["2d"])])
+def test_since_replaces_the_window_in_both_modes(monkeypatch, tmp_path, fill_limit, since_days, cap, expected):
+    """A 60-day-old episode asked for with --since was dropped by the 30-day window unless
+    --fill-limit was passed too, and the run still reported success."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from src.podcast import orchestrator
+
+    since = (datetime.now(timezone.utc) - timedelta(days=since_days)).strftime("%Y-%m-%d") if since_days else None
+    monkeypatch.setattr(feed_source, "fetch_feed_episodes", lambda show: _aged_feed(2, 60, 120))
+    processor = Mock()
+    monkeypatch.setenv("RECONCILE_RELEASE_DATES", "0")
+    monkeypatch.setattr(orchestrator, "episode_ingest_lock", lambda *a: nullcontext(True))
+    monkeypatch.setattr(orchestrator, "EpisodeProcessor", Mock(return_value=processor))
+    monkeypatch.setattr(
+        orchestrator, "_filter_unprocessed_episodes", lambda episodes, name, limit, *a, **k: episodes[:limit]
+    )
+    orchestrator._process_single_podcast(
+        podcast={"name": "財報狗", "link": "https://example.com/list", "limit": cap, "lookback_days": 30},
+        config_file=tmp_path / "other.json",
+        rerun_from=None,
+        transcript_service="local",
+        use_file_mode=False,
+        reuse_existing_transcript=False,
+        fill_limit=fill_limit,
+        base_config=SimpleNamespace(temp_dir=tmp_path),
+        service_container=SimpleNamespace(firebase_service=None),
+        since=since,
+    )
+    assert [call.args[0]["title"] for call in processor.process_episode.call_args_list] == expected
+
+
+@pytest.mark.parametrize(
+    "show, expected",
+    [
+        ({"name": "財報狗", "lookback_days": 30}, ["2d"]),
+        ({"name": "財報狗"}, ["2d"]),  # registry fallback: the bundled window applies
+        ({"name": "財報狗", "lookback_days": 90}, ["2d", "60d"]),
+        ({"name": "no window configured"}, ["2d", "60d", "120d"]),
+    ],
+)
+def test_watcher_uses_the_same_window_as_the_scheduled_ingest(monkeypatch, show, expected):
+    from src import watcher
+    from src.service import upload_to_firebase
+
+    monkeypatch.setattr(feed_source, "fetch_feed_episodes", lambda show: _aged_feed(2, 60, 120, 150))
+    firebase = Mock()
+    firebase.get_episode_by_fields.return_value = None
+    monkeypatch.setattr(upload_to_firebase, "FirebaseService", Mock(return_value=firebase))
+    assert [ep["title"] for ep in watcher._find_new_episodes(show, limit=3)] == expected

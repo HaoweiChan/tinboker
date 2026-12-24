@@ -245,6 +245,7 @@ def _find_new_episodes(
     via :func:`fetch_feed_episodes`, so a freshly-published episode is detected
     within the poll interval rather than after the mirror catches up hours later.
     """
+    from src.podcast.orchestrator import _lookback_days, _select_recent_episodes
     from src.service.feed_source import fetch_feed_episodes
 
     name = show.get("name", "Unknown")
@@ -252,7 +253,13 @@ def _find_new_episodes(
     if not episodes:
         return []
 
-    candidates = episodes[:limit]
+    # Same window as the scheduled ingest, applied before the cap: on a sparse feed the
+    # newest few episodes can be months old.
+    candidates = _select_recent_episodes(
+        episodes, lookback_days=_lookback_days(show), max_episodes=limit, legacy_limit=None
+    )
+    if not candidates:
+        return []
 
     from src.service.upload_to_firebase import FirebaseService
     try:
