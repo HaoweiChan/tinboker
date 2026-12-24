@@ -217,3 +217,16 @@ def test_watcher_uses_the_same_window_as_the_scheduled_ingest(monkeypatch, show,
     firebase.get_episode_by_fields.return_value = None
     monkeypatch.setattr(upload_to_firebase, "FirebaseService", Mock(return_value=firebase))
     assert [ep["title"] for ep in watcher._find_new_episodes(show, limit=3)] == expected
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+@pytest.mark.parametrize("feed", [[{"title": str(i)} for i in range(200)], _aged_feed(1, 2)])
+def test_a_zero_watcher_cap_selects_nothing(monkeypatch, limit, feed):
+    from src import watcher
+    from src.service import upload_to_firebase
+
+    monkeypatch.setattr(feed_source, "fetch_feed_episodes", lambda show: feed)
+    firebase = Mock()
+    firebase.get_episode_by_fields.return_value = None
+    monkeypatch.setattr(upload_to_firebase, "FirebaseService", Mock(return_value=firebase))
+    assert watcher._find_new_episodes({"name": "財報狗"}, limit=limit) == []
