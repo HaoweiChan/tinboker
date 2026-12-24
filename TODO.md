@@ -1,6 +1,18 @@
 # Tinboker TODO
 
-Last updated: 2026-09-27
+Last updated: 2026-12-24
+
+## Maintenance Mode (since 2026-12-24)
+
+TinBoker is in maintenance mode: stability and bug fixes only, no new user-facing features.
+
+- TKB-002 to TKB-008 are `wont_do`. Their sections stay as history; do not pick them up.
+- TKB-010 to TKB-013 are still `review`: verify and close them, do not extend them.
+- Known bugs are tracked in GitHub Issues.
+- Do not run `scripts/sync_todo_to_github.py`: it opens a new issue for every task without a
+  `github_issue`, including the finished ones.
+
+The North Star and Roadmap Order sections below are kept for reference.
 
 ## North Star
 
@@ -233,7 +245,7 @@ included in `main` and production release history; this implementation task is d
 
 ```yaml
 id: TKB-008
-status: ready
+status: wont_do
 priority: P0
 area:
 - pipelines
@@ -345,7 +357,7 @@ LLM-generated hyperedges until the deterministic graph is stable.
 
 ```yaml
 id: TKB-002
-status: ready
+status: wont_do
 priority: P0
 area:
 - pipelines
@@ -467,7 +479,7 @@ The first version should optimize for:
 
 ```yaml
 id: TKB-003
-status: ready
+status: wont_do
 priority: P0
 area:
 - backend
@@ -570,7 +582,7 @@ Email capture is enough for first iteration.
 
 ```yaml
 id: TKB-004
-status: idea
+status: wont_do
 priority: P1
 area:
 - pipelines
@@ -621,7 +633,7 @@ Start with curated watchlist, not open-ended crawling.
 
 ```yaml
 id: TKB-005
-status: idea
+status: wont_do
 priority: P1
 area:
 - frontend
@@ -676,7 +688,7 @@ Start with lightweight comment threads.
 
 ```yaml
 id: TKB-006
-status: idea
+status: wont_do
 priority: P2
 area:
 - backend
@@ -741,7 +753,7 @@ Do not build trading execution, portfolio manager, or automated recommendations 
 
 ```yaml
 id: TKB-007
-status: idea
+status: wont_do
 priority: P2
 area:
 - backend
@@ -1105,7 +1117,6 @@ When an agent starts work:
 7. Open or update a PR.
 8. Update `pr:` and implementation notes.
 9. Move status to `review` when implementation is ready.
-10. Run `python scripts/sync_todo_to_github.py` if GitHub Issues / Project should be updated.
 
 GitHub Issues and GitHub Projects are mirrors.
 
