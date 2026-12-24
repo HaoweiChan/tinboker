@@ -12,6 +12,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Qu
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from src.models.stock import CompanyDetail
+from src.services.data_collection_service import HistoryUnavailableError
 from src.services.stock import StockService
 from src.services.websocket_subscriber import WebSocketSubscriber
 from src.database.postgres import get_session
@@ -919,6 +920,7 @@ async def get_stock_by_ticker(
       - ALL: All available data (default if not specified)
     - before: Optional Unix timestamp (ms). Fetch historical data ending before this time.
       Used for infinite scroll / lazy loading of older data.
+      404 means there is nothing older; 503 means the upstream failed, so retry later.
     """
     # Validate timeframe if provided
     if timeframe:
@@ -929,14 +931,19 @@ async def get_stock_by_ticker(
                 detail=f"Invalid timeframe: {timeframe}. Valid options: 1H, 1D, 1W, 1M, 3M, 6M, 1Y, YTD, ALL"
             )
     
-    stock = await stock_service.get_stock_info_async(ticker.upper(), timeframe=timeframe, before=before)
+    try:
+        stock = await stock_service.get_stock_info_async(ticker.upper(), timeframe=timeframe, before=before)
+        if not stock:
+            # Only on the miss path, so the common case costs nothing: 981A is 00981A.
+            canonical = await asyncio.to_thread(_canonical_tw_ticker, ticker)
+            if canonical != ticker.upper():
+                stock = await stock_service.get_stock_info_async(canonical, timeframe=timeframe, before=before)
+    except HistoryUnavailableError as e:
+        logger.warning(f"Older chart page unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Older chart data is temporarily unavailable")
     if not stock:
-        # Only on the miss path, so the common case costs nothing: 981A is 00981A.
-        canonical = await asyncio.to_thread(_canonical_tw_ticker, ticker)
-        if canonical != ticker.upper():
-            stock = await stock_service.get_stock_info_async(canonical, timeframe=timeframe, before=before)
-    if not stock:
-        raise HTTPException(status_code=404, detail=f"Stock {ticker} not found")
+        # The chart stops paging on this 404, so it must only mean "nothing older".
+        raise HTTPException(status_code=404, detail=f"No chart data for {ticker} before {before}" if before else f"Stock {ticker} not found")
     return stock
 
 

@@ -11,7 +11,8 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from src.services import daily_bars
-from src.services.data_collection_service import DataCollectionService
+from src.services.data_collection_service import DataCollectionService, HistoryUnavailableError
+from src.services.finmind_service import FinMindAPIError, FinMindAPIService
 from src.services.massive_service import MassiveAPIError
 
 
@@ -303,6 +304,7 @@ def test_stored_period_pagination_uses_exclusive_market_date(monkeypatch):
 @pytest.mark.parametrize("timeframe", ["1W", "1M"])
 @pytest.mark.parametrize("before", [None, 1768003200000])
 def test_tw_cold_store_aggregates_provider_daily_bars(monkeypatch, timeframe, before):
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
     svc, _, finmind = _service()
     monkeypatch.setattr(daily_bars, "read_bars", lambda *a: [])
     bars = _bars("2026-01-05", 3)
@@ -311,8 +313,11 @@ def test_tw_cold_store_aggregates_provider_daily_bars(monkeypatch, timeframe, be
                                 .replace(tzinfo=timezone.utc).timestamp() * 1000)}
         for bar in bars
     ]
-    history = SimpleNamespace(day=[], add_record=lambda r: history.day.append(r))
-    svc._fetch_finmind_daily_aggregates("2330", history, timeframe=timeframe, before=before)
+    if before:
+        history = svc.collect_stock_data("2330", timeframe=timeframe, before=before).stock_price_history
+    else:
+        history = SimpleNamespace(day=[], add_record=lambda r: history.day.append(r))
+        svc._fetch_finmind_daily_aggregates("2330", history, timeframe=timeframe)
     assert len(history.day) == 1
     assert history.day[0].open == 100
     assert history.day[0].close == 102
@@ -328,3 +333,103 @@ def test_stored_period_chart_survives_display_name_failure(monkeypatch):
     assert stock is not None and stock.metadata.stock_name == "MU"
     assert len(stock.stock_price_history.day) == 1 and stock.price == 102
     assert massive.mock_calls == finmind.mock_calls == []
+
+
+# ── older chart pages (issue #662) ─────────────────────────────────────────
+#
+# Measured on dev 2026-12-24: 00981A asked for bars before its first bar got that same bar
+# back every time, so the chart never stopped asking; NVDA got a 404 because the minute
+# budget was spent, so the chart stopped for good.
+
+def _ms(date: str, tz) -> int:
+    return int(datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=tz).timestamp() * 1000)
+
+
+@pytest.fixture
+def empty_store(monkeypatch):
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: [])
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+
+
+def test_tw_page_excludes_the_bar_it_was_asked_from_and_ends(empty_store):
+    svc, _, finmind = _service()
+    finmind.get_daily_aggregates.return_value = []
+    assert svc.collect_stock_data("00981A", timeframe="1D", before=_ms("2025-05-27", timezone.utc)) is None
+    assert finmind.get_daily_aggregates.call_args.kwargs["to_date"] == "2025-05-26"
+
+
+def test_us_page_costs_one_upstream_call_and_excludes_the_bar_it_was_asked_from(empty_store):
+    svc, massive, _ = _service()
+    massive.client.list_aggs.return_value = [_agg("2025-05-29", 139.0), _agg("2025-05-30", 135.0)]
+    stock = svc.collect_stock_data("NVDA", timeframe="1D", before=_ms("2025-06-02", daily_bars_ny()))
+    assert [b.date for b in stock.stock_price_history.day] == ["2025-05-29", "2025-05-30"]
+    assert massive.client.list_aggs.call_args.kwargs["to"] == "2025-06-01"
+    assert len(massive.mock_calls) == 1  # no details, snapshot or financials
+
+
+def test_page_covered_by_the_store_makes_no_upstream_call(monkeypatch):
+    svc, massive, finmind = _service()
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: _bars("2024-06-01", 365))
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+    for ticker, tz in (("NVDA", daily_bars_ny()), ("2330", timezone.utc)):
+        stock = svc.collect_stock_data(ticker, timeframe="1D", before=_ms("2025-06-01", tz))
+        assert len(stock.stock_price_history.day) == 365
+    assert massive.mock_calls == [] and finmind.mock_calls == []
+
+
+def test_past_the_massive_plan_window_is_the_end_of_history(empty_store):
+    svc, massive, _ = _service()
+    massive.client.list_aggs.side_effect = RuntimeError(
+        '{"status":"NOT_AUTHORIZED","message":"Your plan doesn\'t include this data timeframe."}')
+    assert svc.collect_stock_data("NVDA", timeframe="1D", before=_ms("2024-12-24", daily_bars_ny())) is None
+
+
+def test_upstream_failure_is_not_the_end_of_history(empty_store):
+    svc, massive, finmind = _service()
+    massive.client.list_aggs.side_effect = MassiveAPIError("Massive minute budget spent")
+    finmind.get_daily_aggregates.side_effect = FinMindAPIError("quota")
+    for ticker in ("NVDA", "2330"):
+        with pytest.raises(HistoryUnavailableError):
+            svc.collect_stock_data(ticker, timeframe="1D", before=1748736000000)
+
+
+def test_intraday_views_do_not_page_into_daily_bars():
+    svc, massive, finmind = _service()
+    for ticker in ("NVDA", "2330"):
+        assert svc.collect_stock_data(ticker, timeframe="1H", before=1748736000000) is None
+    assert massive.mock_calls == [] and finmind.mock_calls == []
+
+
+def test_finmind_strict_tells_a_failed_request_from_an_empty_one(monkeypatch):
+    svc = FinMindAPIService.__new__(FinMindAPIService)
+    monkeypatch.setattr(svc, "_make_request", lambda params: None, raising=False)
+    assert svc.get_daily_aggregates("2330") == []
+    with pytest.raises(FinMindAPIError):
+        svc.get_daily_aggregates("2330", strict=True)
+    monkeypatch.setattr(svc, "_make_request", lambda params: {"status": 200, "data": []}, raising=False)
+    assert svc.get_daily_aggregates("2330", strict=True) == []
+
+
+@pytest.mark.parametrize("upstream, status", [
+    (lambda **k: [_agg("2025-05-30", 135.0)], 200),
+    (lambda **k: [], 404),
+    (Mock(side_effect=MassiveAPIError("Massive minute budget spent")), 503),
+])
+def test_older_page_status_codes(monkeypatch, empty_store, upstream, status):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.routers import stock as router
+    from src.services.stock import StockService
+
+    svc, massive, _ = _service()
+    massive.client.list_aggs = upstream
+    monkeypatch.setattr(router, "stock_service", StockService(data_collection_service=svc))
+    monkeypatch.setattr(router, "_canonical_tw_ticker", lambda t: t)
+    app = FastAPI()
+    app.include_router(router.router)
+    # 1Y: the service's date filter counts back from today and must not empty an old page
+    r = TestClient(app).get("/api/stocks/NVDA", params={"timeframe": "1Y", "before": 1748736000000})
+    assert r.status_code == status
+    if status == 200:
+        assert [p["date"] for p in r.json()["chartData"]] == ["2025-05-30"]

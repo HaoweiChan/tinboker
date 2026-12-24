@@ -633,7 +633,8 @@ class FinMindAPIService:
         ticker: str,
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
-        limit: int = 50000
+        limit: int = 50000,
+        strict: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Get daily aggregate bars (OHLCV).
@@ -643,6 +644,8 @@ class FinMindAPIService:
             from_date: Start date (YYYY-MM-DD)
             to_date: End date (YYYY-MM-DD)
             limit: Maximum number of bars to return
+            strict: Raise FinMindAPIError when the request failed, instead of returning []
+                as if there were no bars
             
         Returns:
             List of daily bar dicts with OHLCV data
@@ -661,6 +664,8 @@ class FinMindAPIService:
             }
             
             data = self._make_request(params)
+            if data is None and strict:
+                raise FinMindAPIError(f"FinMind request failed for {ticker}")
             bars = []
             if data and data.get("data"):
                 df = pd.DataFrame(data["data"])
@@ -686,5 +691,7 @@ class FinMindAPIService:
                     })
             return bars
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"Error fetching daily aggregates for {ticker}: {e}")
             return []
