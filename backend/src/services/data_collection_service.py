@@ -1,10 +1,10 @@
 """Data collection service for stock data from Massive and FinMind APIs."""
 import logging
-from typing import Optional, List, Dict, Any
-from datetime import datetime, timedelta, timezone
+from typing import Optional, List, Dict, Any, Tuple
+from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 from src.services import daily_bars
-from src.services.massive_service import MassiveAPIService, MassiveAPIError
+from src.services.massive_service import MassiveAPIService, MassiveAPIError, _looks_us
 from src.services.finmind_service import FinMindAPIService, FinMindAPIError, is_tw_ticker
 from src.models.schemas import Stock, StockMetadata, StockPriceRecord, StockPriceHistory, CompanyStats
 
@@ -27,6 +27,18 @@ def _bar_record(bar: Dict[str, Any], tz: timezone) -> StockPriceRecord:
         open=bar.get("open") if bar.get("open") is not None else close,
         max=high, min=low, close=close, spread=high - low, Trading_turnover=0.0,
     )
+
+
+def _window(end: datetime, timeframe: Optional[str]) -> Tuple[str, str, int]:
+    """(from_date, to_date, days) of the daily bars a chart ending on ``end`` draws."""
+    days = {"1W": 1825, "1M": 3650, "YTD": (end - end.replace(month=1, day=1)).days,
+            "ALL": 1825}.get(timeframe or "", 365)
+    return (end - timedelta(days=days)).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"), days
+
+
+class HistoryUnavailableError(Exception):
+    """The upstream failed while fetching an older chart page. Not the end of history:
+    the caller should try again later."""
 
 
 class DataCollectionService:
@@ -59,23 +71,29 @@ class DataCollectionService:
             ticker: Stock ticker symbol (e.g., "NVDA", "AAPL" for US, "2330" for Taiwan)
             use_mock_fallback: Whether to fall back to mock data on error
             timeframe: Optional timeframe filter (1H, 1D) - affects data granularity
-            before: Optional Unix timestamp (ms). Fetch data ending before this time for infinite scroll.
+            before: Optional Unix timestamp (ms). Fetch one older chart page (see ``_older_page``).
             
         Returns:
             Stock object with all data or None if not found
+
+        Raises:
+            HistoryUnavailableError: only with ``before``, when the upstream failed
         """
+        if before:
+            return self._older_page(ticker, timeframe, before)
+
         # Weekly/monthly charts use the daily store before spending any provider budget.
         if timeframe in ("1W", "1M"):
-            stock = self._stock_from_stored_bars(ticker, timeframe, before=before)
+            stock = self._stock_from_stored_bars(ticker, timeframe)
             if stock:
                 return stock
 
         # Route based on ticker type
         if self._is_taiwan_stock(ticker):
-            # Taiwan stock - use FinMind API (before supported for daily aggregates)
+            # Taiwan stock - use FinMind API
             try:
-                logger.info(f"Collecting data for Taiwan stock {ticker} from FinMind API (timeframe: {timeframe}, before: {before})...")
-                stock = self._collect_from_finmind(ticker, timeframe=timeframe, before=before)
+                logger.info(f"Collecting data for Taiwan stock {ticker} from FinMind API (timeframe: {timeframe})...")
+                stock = self._collect_from_finmind(ticker, timeframe=timeframe)
                 if stock:
                     logger.info(f"Successfully collected data for {ticker} from FinMind API")
                     return stock
@@ -86,8 +104,8 @@ class DataCollectionService:
         else:
             # US stock - use Massive API
             try:
-                logger.info(f"Collecting data for US stock {ticker} from Massive API (timeframe: {timeframe}, before: {before})...")
-                stock = self._collect_from_massive(ticker, timeframe=timeframe, before=before)
+                logger.info(f"Collecting data for US stock {ticker} from Massive API (timeframe: {timeframe})...")
+                stock = self._collect_from_massive(ticker, timeframe=timeframe)
                 if stock:
                     logger.info(f"Successfully collected data for {ticker} from Massive API")
                     return stock
@@ -99,7 +117,7 @@ class DataCollectionService:
         # The provider failed before it could return anything (on 2026-09-17 a Massive 429
         # on ticker details emptied NVDA's chart and 404'd its share card). A daily view can
         # still be drawn from stored bars; the result is flagged so it is never cached.
-        if not before and timeframe not in ('1H', '1Min', '1D', '1W', '1M'):
+        if timeframe not in ('1H', '1Min', '1D', '1W', '1M'):
             stock = self._stock_from_stored_bars(ticker, timeframe)
             if stock:
                 logger.warning(f"Serving {ticker} from stored bars: the upstream API failed")
@@ -109,20 +127,60 @@ class DataCollectionService:
             logger.warning(f"No data available for {ticker} from any API source")
         return None
 
-    def _stock_from_stored_bars(self, ticker: str, timeframe: Optional[str], before: Optional[int] = None) -> Optional[Stock]:
+    def _older_page(self, ticker: str, timeframe: Optional[str], before: int) -> Optional[Stock]:
+        """The chart page that ends the day before ``before`` (exclusive, or the oldest bar
+        would come back forever). Bars only: at most one upstream call, and none when the
+        store covers the window.
+
+        None means there is nothing older, so the client can stop asking. An upstream
+        failure raises instead, so a spent rate budget is not mistaken for the end.
+
+        ponytail: a trading halt longer than the window reads as the end of history; walk
+        back another window if a real ticker ever hits that.
+        """
+        if timeframe == "1H":
+            return None  # intraday views cover one session and are not paged
+        tw = self._is_taiwan_stock(ticker)
+        tz = timezone.utc if tw else _NEW_YORK
+        from_date, to_date, days = _window(datetime.fromtimestamp(before / 1000, tz=tz) - timedelta(days=1), timeframe)
+        try:
+            bars = daily_bars.read_bars(ticker, from_date, to_date)
+        except Exception as e:
+            logger.warning(f"Stored bars unavailable for {ticker}: {e}")
+            bars = []
+        # The next page starts before this one's first bar, so a hole here is never filled.
+        if not daily_bars.gapless(bars, from_date, to_date) and (tw or _looks_us(ticker)):  # nobody serves other markets
+            try:
+                if tw:
+                    fetched = self.finmind_service.get_daily_aggregates(
+                        ticker, from_date=from_date, to_date=to_date, limit=days + 50, strict=True)
+                else:
+                    fetched = daily_bars.fetch_us_bars(self.massive_service.client, ticker, from_date, to_date, days + 50,
+                                                       strict=True)
+                in_window = [b for b in fetched if from_date <= b["date"] <= to_date]
+                if fetched and not in_window:
+                    raise ValueError(f"no bar inside {from_date}..{to_date}")
+                fetched = in_window
+            except Exception as e:
+                # The plan only reaches back so far; past that Massive refuses every request
+                # with this message. Any other refusal (a bad key, say) is a failure.
+                if tw or not ("NOT_AUTHORIZED" in str(e) and "data timeframe" in str(e)):
+                    raise HistoryUnavailableError(f"{ticker} bars before {to_date}: {e}") from e
+                fetched = []
+            bars = daily_bars.merge(bars, fetched)
+        return self._stock_from_bars(ticker, timeframe, bars, tz) if bars else None
+
+    def _stock_from_stored_bars(self, ticker: str, timeframe: Optional[str]) -> Optional[Stock]:
         tz = timezone.utc if self._is_taiwan_stock(ticker) else _NEW_YORK
-        end = datetime.fromtimestamp(before / 1000, tz=tz) - timedelta(days=1) if before else datetime.now(tz)
-        days = {"1W": 1825, "1M": 3650, "YTD": (end - end.replace(month=1, day=1)).days,
-                "ALL": 1825}.get(timeframe or "", 365)
-        to_date = end.strftime("%Y-%m-%d")
-        from_date = (end - timedelta(days=days)).strftime("%Y-%m-%d")
+        from_date, to_date, _ = _window(datetime.now(tz), timeframe)
         try:
             bars = daily_bars.read_bars(ticker, from_date, to_date)
         except Exception as e:
             logger.warning(f"Stored-bar fallback failed for {ticker}: {e}")
             return None
-        if not bars:
-            return None
+        return self._stock_from_bars(ticker, timeframe, bars, tz) if bars else None
+
+    def _stock_from_bars(self, ticker: str, timeframe: Optional[str], bars: List[Dict[str, Any]], tz: tzinfo) -> Stock:
         try:
             name = daily_bars.display_name(ticker) or ticker
         except Exception as e:
@@ -147,14 +205,13 @@ class DataCollectionService:
             from_stored_bars=True,
         )
     
-    def _collect_from_finmind(self, ticker: str, timeframe: Optional[str] = None, before: Optional[int] = None) -> Optional[Stock]:
+    def _collect_from_finmind(self, ticker: str, timeframe: Optional[str] = None) -> Optional[Stock]:
         """
         Collect data from FinMind API for Taiwan stocks.
         
         Args:
             ticker: Stock ticker symbol (numeric, e.g., "2330")
             timeframe: Optional timeframe filter (1H, 1D, 1W, 1M, etc.) - determines data granularity
-            before: Optional Unix timestamp (ms). When provided, fetch data ending before this time (pagination).
         """
         # Get ticker details
         details = self.finmind_service.get_ticker_details(ticker)
@@ -181,14 +238,14 @@ class DataCollectionService:
         price_history = StockPriceHistory()
         
         try:
-            if timeframe in ['1H', '1D'] and not before:
-                # Fetch minute-level aggregates for intraday timeframes (no before for minute)
+            if timeframe in ['1H', '1D']:
+                # Fetch minute-level aggregates for intraday timeframes
                 logger.info(f"Fetching minute-level aggregates for {ticker} (timeframe: {timeframe})")
                 self._fetch_finmind_minute_aggregates(ticker, timeframe, price_history)
             else:
-                # Fetch daily aggregates for longer timeframes or when before is set
-                logger.info(f"Fetching daily aggregates for {ticker} (timeframe: {timeframe or 'ALL'}, before: {before})")
-                self._fetch_finmind_daily_aggregates(ticker, price_history, timeframe=timeframe, before=before)
+                # Fetch daily aggregates for longer timeframes
+                logger.info(f"Fetching daily aggregates for {ticker} (timeframe: {timeframe or 'ALL'})")
+                self._fetch_finmind_daily_aggregates(ticker, price_history, timeframe=timeframe)
         except Exception as e:
             logger.warning(f"Could not fetch historical data for {ticker}: {e}")
             # Continue without historical data
@@ -262,9 +319,8 @@ class DataCollectionService:
         ticker: str,
         price_history: StockPriceHistory,
         timeframe: Optional[str] = None,
-        before: Optional[int] = None,
     ) -> None:
-        """Fetch daily aggregates from FinMind. Supports timeframe and before (pagination) like US/Massive."""
+        """Fetch daily aggregates from FinMind."""
         # Align window size with Massive: 1D=365d, 1W~2y, 1M~3y, 3M/6M/1Y, YTD, ALL=5y
         days = 365
         if timeframe == "1W":
@@ -279,77 +335,31 @@ class DataCollectionService:
             now = datetime.now()
             start_of_year = datetime(now.year, 1, 1)
             days = (now - start_of_year).days
-            if before:
-                end_dt = datetime.fromtimestamp(before / 1000)
-                days = max((end_dt - datetime(end_dt.year, 1, 1)).days, 1)
         elif timeframe == "ALL":
             days = 1825
 
-        if before:
-            end_datetime = datetime.fromtimestamp(before / 1000)
-            to_date = end_datetime.strftime("%Y-%m-%d")
-            from_date = (end_datetime - timedelta(days=days)).strftime("%Y-%m-%d")
-            logger.info(f"Fetching FinMind daily for {ticker} before {to_date} (pagination)")
-        else:
-            from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-            to_date = datetime.now().strftime("%Y-%m-%d")
+        from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        to_date = datetime.now().strftime("%Y-%m-%d")
 
-        if not before:
-            # Stored TWSE/TPEx bars match FinMind exactly; ask FinMind only for what is newer
-            # than the last stored day (usually today's session), and keep the stored bars if
-            # it fails. Pagination (``before``) still goes to FinMind: the store is shallow.
-            try:
-                stored = daily_bars.read_bars(ticker, from_date, to_date)
-            except Exception as e:
-                logger.warning(f"Stored bars unavailable for {ticker}: {e}")
-                stored = []
-            start = daily_bars.fetch_from(stored, from_date, to_date, us=False)
-            try:
-                fetched = self.finmind_service.get_daily_aggregates(
-                    ticker, from_date=start, to_date=to_date, limit=min(days + 50, 50000))
-                fetched = [{"date": datetime.fromtimestamp(b["timestamp"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
-                            "open": b.get("open"), "high": b.get("high"), "low": b.get("low"),
-                            "close": b.get("close"), "volume": b.get("volume", 0)} for b in fetched]
-            except Exception as e:
-                if not daily_bars.covers(stored, from_date):
-                    raise
-                logger.warning(f"FinMind tail fetch failed for {ticker}, serving stored bars: {e}")
-                fetched = []
-            for bar in daily_bars.aggregate(daily_bars.merge(stored, fetched), timeframe):
-                price_history.add_record(_bar_record(bar, timezone.utc))
-            return
-
-        limit = min(days + 50, 50000)
-        bars = self.finmind_service.get_daily_aggregates(ticker, from_date=from_date, to_date=to_date, limit=limit)
-        if timeframe in ("1W", "1M"):
-            daily = [{"date": datetime.fromtimestamp(b["timestamp"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
-                      "open": b.get("open"), "high": b.get("high"), "low": b.get("low"),
-                      "close": b.get("close"), "volume": b.get("volume", 0)} for b in bars]
-            for bar in daily_bars.aggregate(daily, timeframe):
-                price_history.add_record(_bar_record(bar, timezone.utc))
-            return
-        
-        for bar in bars:
-            # Convert timestamp to date string
-            try:
-                agg_date = datetime.fromtimestamp(bar["timestamp"] / 1000).strftime("%Y-%m-%d")
-            except:
-                agg_date = datetime.now().strftime("%Y-%m-%d")
-            
-            vol = int(bar.get("volume", 0))
-            record = StockPriceRecord(
-                date=agg_date,
-                timestamp=bar["timestamp"],
-                Trading_Volume=vol,
-                Trading_money=vol * bar.get("close", 0),
-                open=bar.get("open", 0),
-                max=bar.get("high", 0),
-                min=bar.get("low", 0),
-                close=bar.get("close", 0),
-                spread=bar.get("high", 0) - bar.get("low", 0),
-                Trading_turnover=0.0
-            )
-            price_history.add_record(record)
+        # Stored TWSE/TPEx bars match FinMind exactly; ask FinMind only for what is newer
+        # than the last stored day (usually today's session), and keep the stored bars if
+        # it fails.
+        try:
+            stored = daily_bars.read_bars(ticker, from_date, to_date)
+        except Exception as e:
+            logger.warning(f"Stored bars unavailable for {ticker}: {e}")
+            stored = []
+        start = daily_bars.fetch_from(stored, from_date, to_date, us=False)
+        try:
+            fetched = self.finmind_service.get_daily_aggregates(
+                ticker, from_date=start, to_date=to_date, limit=min(days + 50, 50000))
+        except Exception as e:
+            if not daily_bars.covers(stored, from_date):
+                raise
+            logger.warning(f"FinMind tail fetch failed for {ticker}, serving stored bars: {e}")
+            fetched = []
+        for bar in daily_bars.aggregate(daily_bars.merge(stored, fetched), timeframe):
+            price_history.add_record(_bar_record(bar, timezone.utc))
 
     def _fetch_finmind_minute_aggregates(self, ticker: str, timeframe: str, price_history: StockPriceHistory) -> None:
         """
@@ -418,14 +428,13 @@ class DataCollectionService:
             # Fallback to daily aggregates on any error
             self._fetch_finmind_daily_aggregates(ticker, price_history)
     
-    def _collect_from_massive(self, ticker: str, timeframe: Optional[str] = None, before: Optional[int] = None) -> Optional[Stock]:
+    def _collect_from_massive(self, ticker: str, timeframe: Optional[str] = None) -> Optional[Stock]:
         """
         Collect data from Massive API.
         
         Args:
             ticker: Stock ticker symbol
             timeframe: Optional timeframe filter (1H, 1D) - determines data granularity
-            before: Optional Unix timestamp (ms). Fetch data ending before this time for infinite scroll.
         """
         # Get ticker details
         details = self.massive_service.get_ticker_details(ticker)
@@ -458,8 +467,8 @@ class DataCollectionService:
                 self._fetch_minute_aggregates(ticker, timeframe, price_history)
             else:
                 # Fetch aggregates for other timeframes (Day/Week/Month)
-                logger.info(f"Fetching aggregates for {ticker} (timeframe: {timeframe or '1D'}, before: {before})")
-                self._fetch_aggregates(ticker, price_history, timeframe, before)
+                logger.info(f"Fetching aggregates for {ticker} (timeframe: {timeframe or '1D'})")
+                self._fetch_aggregates(ticker, price_history, timeframe)
         except Exception as e:
             logger.warning(f"Could not fetch historical data for {ticker}: {e}")
             # Continue without historical data
@@ -528,15 +537,13 @@ class DataCollectionService:
         )
         return stock
 
-    def _fetch_aggregates(self, ticker: str, price_history: StockPriceHistory, timeframe: Optional[str] = None, before: Optional[int] = None) -> None:
+    def _fetch_aggregates(self, ticker: str, price_history: StockPriceHistory, timeframe: Optional[str] = None) -> None:
         """Fetch aggregates for specified timeframe.
         
         Args:
             ticker: Stock ticker symbol
             price_history: StockPriceHistory object to populate with data
             timeframe: Timeframe filter (1D, 1W, 1M, YTD, ALL)
-            before: Optional Unix timestamp (ms). When provided, fetch data ending before this time.
-                    Used for infinite scroll / pagination to load older historical data.
         """
         timespan = 'day'
         days = 365  # Default to 1 year
@@ -559,15 +566,8 @@ class DataCollectionService:
             timespan = 'day'
             days = 1825  # 5 years
         
-        # When 'before' is provided, use it as the end date for pagination
-        if before:
-            end_datetime = datetime.fromtimestamp(before / 1000)
-            to_date = end_datetime.strftime("%Y-%m-%d")
-            from_date = (end_datetime - timedelta(days=days)).strftime("%Y-%m-%d")
-            logger.info(f"Fetching historical data for {ticker} before {to_date} (pagination mode)")
-        else:
-            from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-            to_date = datetime.now().strftime("%Y-%m-%d")
+        from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        to_date = datetime.now().strftime("%Y-%m-%d")
         
         if not self.massive_service._clients:  # not `.client`: that takes a budget unit
             raise MassiveAPIError("Massive API client not initialized")
@@ -576,7 +576,7 @@ class DataCollectionService:
         limit = days if timespan == 'day' else (days // 7 if timespan == 'week' else days // 30)
         limit += 50 # Buffer
 
-        if timespan == 'day' and not before:
+        if timespan == 'day':
             self._fill_us_daily(ticker, price_history, from_date, to_date, limit)
             return
         
