@@ -29,6 +29,27 @@ def build_messages(state: PipelineState) -> list[dict[str, str]]:
     ]
 
 
+def _drop_mismatched_companies(rows: list[Any]) -> list[Any]:
+    """Drop insights whose company contradicts the listing behind their ticker.
+
+    Models name the right company next to the wrong code (日月光 as 2303, which is 聯電),
+    and that would file one company's thesis under another. Rows without a
+    ``company_name`` (older drafts) cannot be checked and pass through.
+    """
+    from src.pipeline.utils import unlink_mismatched_tickers
+
+    kept = []
+    for row in rows:
+        name = row.pop("company_name", None) if isinstance(row, dict) else None
+        if name:
+            link = f"[{name}](#ticker:{row.get('ticker')})"
+            if unlink_mismatched_tickers(link) != link:
+                print(f"  ⚠ dropped ticker insight: {name} is not {row.get('ticker')}")
+                continue
+        kept.append(row)
+    return kept
+
+
 def postprocess(result: Any, state: PipelineState) -> dict[str, Any]:
     """Anchor indexed evidence to source sentences; retain legacy time-only rows."""
     normalized = deepcopy(result)
@@ -37,6 +58,8 @@ def postprocess(result: Any, state: PipelineState) -> dict[str, Any]:
         rows = normalized.get("ticker_insights")
         if not isinstance(rows, list):
             rows = normalized.get("ticker_recommendations", [])
+    if isinstance(rows, list):
+        rows[:] = _drop_mismatched_companies(rows)
     sentences = state.get("sentences") or [
         sentence for event in state.get("clustered_events", [])
         for sentence in event.get("sentences", [])

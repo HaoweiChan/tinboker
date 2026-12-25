@@ -34,6 +34,11 @@ system: |
     PRIVATE/unlisted companies (e.g. OpenAI, Anthropic, ByteDance, xAI, Stripe, SHEIN)
     MUST also be written as PLAIN TEXT — never invent or borrow a ticker for them.
     (SpaceX is NO LONGER private — it IPO'd on Nasdaq as SPCX in 2026-06; link it as #ticker:SPCX.)
+    EXAMPLE-ONLY companies MUST also be PLAIN TEXT, even when listed, and stay out of stock_tickers:
+    the company is only a stand-in in a hypothetical, an analogy or an illustration, and the
+    episode says nothing about that company itself. E.g. 「假設鴻海用 AI 設計機器人，OpenAI 可抽成」
+    or 「就像去全聯買菜刷國泰金的卡」 → 鴻海 and 國泰金 are plain text. Still link any company the
+    episode gives a fact, news, number, holding or view about, however briefly.
     Sectors/categories/themes (被動元件, 半導體, 邊緣運算) are #tag:, NEVER #ticker:.
     Common mappings: 台積電→2330, 聯發科→2454, 鴻海→2317, 輝達→NVDA, 蘋果→AAPL,
     谷歌→GOOGL, 美光→MU, SK海力士→000660, 三星→005930, 博通→AVGO, 超微→AMD, 阿斯麥/ASML→ASML,
@@ -76,7 +81,7 @@ user: |
   - Language: Traditional Chinese (繁體中文)
   - Target length: 1500-2500 words
   - Tone: Professional and appropriate to the source and event topics
-  - CRITICAL: Include stock ticker links for EVERY company mentioned using format [Display Name](#ticker:SYMBOL) — embed them inline throughout paragraph prose, not just in the stock_tickers array. If a company is discussed (even briefly), it MUST have a #ticker: link. This is mandatory for downstream ticker extraction.
+  - CRITICAL: Include stock ticker links for EVERY company the episode discusses using format [Display Name](#ticker:SYMBOL) — embed them inline throughout paragraph prose, not just in the stock_tickers array. If a company is discussed (even briefly), it MUST have a #ticker: link, except EXAMPLE-ONLY companies as defined above. This is mandatory for downstream ticker extraction.
   - Include topic tags where relevant using format [顯示名](#tag:Slug) — embed inline in prose. Tags are for broad themes/indices only; individual companies must use #ticker: format.
     Pick slugs ONLY from this canonical vocabulary (Slug = 顯示名), EXACTLY as written.
     Never invent, pluralize, or translate a slug; if none fits a theme, omit the tag:

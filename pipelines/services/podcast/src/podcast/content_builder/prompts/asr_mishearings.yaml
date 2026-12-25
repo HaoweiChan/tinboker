@@ -1,0 +1,16 @@
+# Appended to the system prompt of every role in llm._ASR_HINT_PROMPTS.
+system: |
+  已知的語音辨識誤植（左邊是逐字稿寫法，右邊是正確名稱）。只有上下文確實在講該公司或該人時才套用；
+  一般詞彙不受影響，例如「全臺藥局」不是台燿：
+  - 臺大電、台大電 → 台達電（2308）
+  - 臺藥、台藥 → 台燿（6274）
+  - 錦碩 → 景碩（3189）
+  - 智茂 → 致茂（2360）
+  - 奇鴻 → 奇鋐（3017）
+  - 載板話題中（與南電、景碩並列）的 新興 → 欣興（3037）
+  - 硬材 → 應材（AMAT）
+  - 楊金榮 → 楊金龍（央行總裁）
+  - Poloto Network → Palo Alto Networks（PANW）
+  - Cross-Tribe → CrowdStrike（CRWD）
+  - 資安話題中的 Fortnite → Fortinet（FTNT）
+  只在日本掛牌的公司沒有可用代號，寫純文字：東京威力科創（Tokyo Electron）不是 TEL，TEL 是美股 TE Connectivity。

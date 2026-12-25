@@ -23,6 +23,9 @@ The model id's prefix picks where the call goes:
                                      prefix at all, is forwarded to OpenRouter as-is)
   ``local:<model>``                  an OpenAI-compatible server we host — ollama on the
                                      Mac mini — at ``LOCAL_LLM_BASE_URL``
+  ``claude:<model>``                 the Claude Code CLI in print mode, billed to the
+                                     host's Claude subscription instead of per token.
+                                     ``CLAUDE_CLI_EFFORT`` sets the reasoning effort.
   ``decisions:<provider>/<model>``   OpenRouter's decisions endpoint (TypeSafe Jev): a
                                      typed choice + calibrated probability, never text.
                                      Refused by ``get_model``; callers branch on
@@ -40,12 +43,16 @@ import json
 import logging
 import os
 import re
+import subprocess
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import yaml
@@ -69,7 +76,7 @@ def generation_context(allowed_providers, calls):
 
 
 def _check_provider(model: str) -> str:
-    provider = "local" if model.startswith("local:") else "openrouter"
+    provider = next((p for p in ("local", "claude") if model.startswith(f"{p}:")), "openrouter")
     context = _GENERATION_CONTEXT.get()
     if context is not None and context[0] is not None and provider not in context[0]:
         raise ProviderNotAllowed(f"Auxiliary provider {provider!r} is not allowed by this draft")
@@ -127,6 +134,17 @@ _OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # env-driven for the same reason model ids are: switching hosts must not need a code edit.
 _LOCAL_PREFIX = "local:"
 _LOCAL_BASE_URL_ENV = "LOCAL_LLM_BASE_URL"
+
+# ``claude:<model>`` shells out to ``claude -p``. Effort defaults to medium because the
+# 2026-12-24 A/B on three episodes found reasoning is what repairs ASR-garbled names: with
+# it off, Haiku read a misheard 台達電 as 3045 台灣大 and missed three tickers that were
+# discussed; with it on it fixed both, for ~5 minutes per long episode.
+_CLAUDE_PREFIX = "claude:"
+_CLAUDE_EFFORT_ENV = "CLAUDE_CLI_EFFORT"
+_CLAUDE_TIMEOUT_S = 900
+# The graph fans out in parallel, but each CLI process costs hundreds of MB and the VPS
+# has about 1 GB to spare. Freshness is not a goal, so calls simply queue.
+_CLAUDE_LOCK = threading.Lock()
 
 # ``decisions:<model>`` routes the role at OpenRouter's decisions endpoint (TypeSafe Jev
 # and friends). These models return a typed choice + calibrated probability instead of
@@ -239,12 +257,20 @@ _MAX_TOKENS_MAP: dict[str, int] = {
 }
 
 
+# The prompts that turn transcript text into names or symbols share one list of known
+# mishearings, so a new one is added in a single place.
+_ASR_HINT_PROMPTS = {"extractor", "ticker_extractor", "writer", "name_normalizer"}
+
+
 @lru_cache(maxsize=16)   # one entry per prompt yaml; keep ahead of the file count
 def load_prompt(name: str) -> dict[str, str]:
     """Load a prompt YAML file and return system/user templates."""
     path = _PROMPTS_DIR / f"{name}.yaml"
     with path.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        prompt = yaml.safe_load(f)
+    if name in _ASR_HINT_PROMPTS:
+        prompt["system"] += "\n" + load_prompt("asr_mishearings")["system"]
+    return prompt
 
 
 def _model_name(role: str) -> str:
@@ -326,14 +352,53 @@ def _provider_preference() -> dict[str, Any] | None:
     return {"order": order, "allow_fallbacks": True} if order else None
 
 
+class _ClaudeCLI:
+    """The one ``ChatOpenAI`` method the pipeline uses, served by ``claude -p``."""
+
+    def __init__(self, model: str, timeout: float | None = None):
+        self.model = model
+        self.timeout = timeout or _CLAUDE_TIMEOUT_S
+
+    def invoke(self, messages: list[dict], **_: Any) -> SimpleNamespace:
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        prompt = "\n\n".join(m["content"] for m in messages if m["role"] != "system")
+        # An inherited API key would silently bill per token instead of the subscription.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+        command = [
+            "claude", "-p", "--model", self.model,
+            "--effort", os.getenv(_CLAUDE_EFFORT_ENV) or "medium",
+            "--system-prompt", system, "--output-format", "json",
+            # Text in, text out: no tools, MCP servers, user settings or saved session.
+            "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+            "--no-session-persistence",
+        ]
+        with _CLAUDE_LOCK:
+            done = subprocess.run(  # noqa: S603 — fixed argv, prompt goes through stdin
+                command, input=prompt, capture_output=True, text=True,
+                timeout=self.timeout, env=env, cwd=tempfile.gettempdir(), check=False,
+            )
+        try:
+            reply = json.loads(done.stdout)
+        except json.JSONDecodeError as exc:
+            detail = (done.stderr or done.stdout).strip()[:300]
+            raise RuntimeError(f"claude CLI exited {done.returncode}: {detail}") from exc
+        if reply.get("is_error") or not reply.get("result"):
+            # Expired login and spent plan limits both land here. Raising is what keeps the
+            # episode unpublished (see SummaryNotPersistableError) so a later run retries it.
+            raise RuntimeError(f"claude CLI error: {reply.get('result') or reply.get('subtype')}")
+        served = list(reply.get("modelUsage") or {})
+        metadata = {"model_name": served[0]} if len(served) == 1 else {}
+        return SimpleNamespace(content=reply["result"], response_metadata=metadata)
+
+
 def get_model(
     role: str, *, disable_reasoning: bool = True, model_override: str | None = None,
     max_retries: int = 2, timeout: float | None = None, reasoning_effort: str | None = None,
 ):
     """Get a configured LangChain chat model for a pipeline role.
 
-    Always returns a ``ChatOpenAI`` pointed at OpenRouter. The ``openrouter:``
-    prefix is stripped from the model id before sending; bare model ids (no
+    Returns a ``ChatOpenAI`` pointed at OpenRouter, unless the id's prefix routes it
+    elsewhere (see the module docstring). The ``openrouter:`` prefix is stripped from the model id before sending; bare model ids (no
     prefix) are forwarded to OpenRouter as-is.
 
     ``model_override`` is an invocation-local override for offline draft/evaluation CLIs.
@@ -368,6 +433,9 @@ def get_model(
             base_url=base_url,
             api_key=os.getenv("LOCAL_LLM_API_KEY", "not-needed"),
         )
+
+    if model.startswith(_CLAUDE_PREFIX):
+        return _ClaudeCLI(model[len(_CLAUDE_PREFIX):], timeout)
 
     if model.startswith(_DECISIONS_PREFIX):
         raise RuntimeError(
@@ -428,12 +496,29 @@ def _sanitize_json_text(text: str) -> str:
     return text
 
 
+def _parse_json(text: str) -> Any:
+    """Parse a reply as JSON, ignoring prose a model wrote before or after the value.
+
+    The value may be an array as well as an object: the extractor accepts both.
+    """
+    text = _sanitize_json_text(text)
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        start = re.search(r"```(?:json)?\s*(?=[\[{])", text) or re.search(r"(?=[\[{])", text)
+        if not start:
+            raise
+        return json.JSONDecoder(strict=False).raw_decode(text, start.end())[0]
+
+
 def _json_kwargs(model: str) -> dict[str, Any]:
     """OpenAI-compatible JSON-mode hint for ``model.invoke``.
 
     All models now run on OpenRouter, so we always use the OpenAI response_format.
     Models that don't support it ignore it; the retry loop in invoke_json recovers.
     """
+    if model.startswith(_CLAUDE_PREFIX):
+        return {}  # no such switch on the CLI, and a non-empty value would double every failure
     return {"response_format": {"type": "json_object"}}
 
 
@@ -472,11 +557,9 @@ def invoke_json(role: str, messages: list[dict], schema: dict | None = None) -> 
             else:
                 raise
         response_metadata = getattr(response, "response_metadata", None) or {}
-        raw = _sanitize_json_text(
-            response.content if isinstance(response.content, str) else str(response.content)
-        )
+        raw = response.content if isinstance(response.content, str) else str(response.content)
         try:
-            parsed = json.loads(raw, strict=False)
+            parsed = _parse_json(raw)
         except json.JSONDecodeError as exc:
             last_err = exc
             if attempt < _MAX_RETRIES:
