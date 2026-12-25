@@ -65,7 +65,8 @@ const StockHeaderCard: React.FC<{ symbol: string; insights: TickerInsight[]; epi
   const [isQuoteLoading, setIsQuoteLoading] = useState(true);
   const chartRequestId = useRef(0);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const noOlderDataRef = useRef(false);
+  // When the chart may next ask for older bars. Infinity once history has run out.
+  const nextLoadMoreAtRef = useRef(0);
   const { watchlist, toggleWatchlist, theme } = useAppStore();
   // Sector membership drives both the chips tile and the row layout below.
   const [sectors, setSectors] = useState<SectorByTickerItem[]>([]);
@@ -140,20 +141,23 @@ const StockHeaderCard: React.FC<{ symbol: string; insights: TickerInsight[]; epi
   }, [navigate]);
 
   useEffect(() => {
-    noOlderDataRef.current = false;
+    nextLoadMoreAtRef.current = 0;
     if (symbol) fetchStockData(symbol, timeframe);
     return () => { chartRequestId.current += 1; };
   }, [symbol, timeframe, fetchStockData]);
 
   const handleLoadMore = useCallback(
     async (beforeTimestamp: number) => {
-      if (isLoadingMore || noOlderDataRef.current) return;
+      if (isLoadingMore || Date.now() < nextLoadMoreAtRef.current) return;
       const requestId = chartRequestId.current;
       setIsLoadingMore(true);
       try {
         const moreData = await getStockByTicker(symbol.toUpperCase(), timeframe, { before: beforeTimestamp });
         if (requestId !== chartRequestId.current) return;
-        if (moreData?.chartData && moreData.chartData.length > 0) {
+        // A page with nothing older than what is on screen is the end of history too.
+        if (!moreData.chartData?.some((p) => (p.timestamp ?? 0) < beforeTimestamp)) {
+          nextLoadMoreAtRef.current = Infinity;
+        } else {
           setStockData((prev) => {
             if (!prev) return moreData;
             const getTs = (p: { timestamp?: number; date?: string }): number | null => {
@@ -178,11 +182,12 @@ const StockHeaderCard: React.FC<{ symbol: string; insights: TickerInsight[]; epi
         }
       } catch (e) {
         // 404 here means the feed has no bars older than this — the end of history,
-        // not a failure. Remember it so the chart stops asking on every scroll.
+        // not a failure. Remember it so the chart stops asking on every scroll. Anything
+        // else may pass (the upstream rate budget is per minute), so wait that long.
         const status = (e as { response?: { status?: number } })?.response?.status;
         if (requestId !== chartRequestId.current) return;
-        if (status === 404) noOlderDataRef.current = true;
-        else console.error('[StockHeaderCard] Failed to load more data:', e);
+        nextLoadMoreAtRef.current = status === 404 ? Infinity : Date.now() + 60_000;
+        if (status !== 404) console.error('[StockHeaderCard] Failed to load more data:', e);
       } finally {
         setIsLoadingMore(false);
       }

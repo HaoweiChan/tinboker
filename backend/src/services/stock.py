@@ -109,6 +109,11 @@ class StockService:
             result = self._convert_stock_to_company_detail(
                 stock_data, include_images=not before and not getattr(stock_data, "from_stored_bars", False))
 
+            # An older page is already cut to its window (the filter below counts back from
+            # today, so it would empty the page), and is never cached.
+            if before:
+                return result
+
             # Apply timeframe filtering if provided (for non-standard timeframes that need date filtering)
             # 1H is handled by minute fetch
             # 1D, 1W, 1M are handled by aggregate fetch with specific lookbacks
@@ -123,10 +128,6 @@ class StockService:
                     logger = logging.getLogger(__name__)
                     logger.warning(f"Invalid timeframe '{timeframe}': {e}. Returning unfiltered data.")
             
-            # Pagination requests fetch older chart data — return as-is, never cached.
-            if before:
-                return result
-
             # Only treat this as a usable result when we actually got a price (and, for a
             # daily view, bars). Anything less means part of the fetch failed — caching it
             # would mask the real data for a full TTL, so fall through to the last

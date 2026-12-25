@@ -3,6 +3,7 @@
 Background, measured 2026-09-17: a Massive 429 storm after a deploy emptied NVDA's chart
 while stock_daily_ohlc held the same year of bars (TW identical to FinMind, US identical to
 Massive to the half-cent — except 2026-09-01, stored mid-session for four US tickers)."""
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,7 +12,8 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from src.services import daily_bars
-from src.services.data_collection_service import DataCollectionService
+from src.services.data_collection_service import DataCollectionService, HistoryUnavailableError
+from src.services.finmind_service import FinMindAPIError, FinMindAPIService
 from src.services.massive_service import MassiveAPIError
 
 
@@ -290,6 +292,7 @@ async def test_period_chart_uses_partial_daily_store_without_provider_calls(monk
 def test_stored_period_pagination_uses_exclusive_market_date(monkeypatch):
     svc, massive, _ = _service()
     read = Mock(return_value=_bars("2026-01-02", 1))
+    massive.client.list_aggs.return_value = _raw()
     monkeypatch.setattr(daily_bars, "read_bars", read)
     monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
     before = int(datetime(2026, 1, 5, tzinfo=daily_bars_ny()).timestamp() * 1000)
@@ -297,12 +300,12 @@ def test_stored_period_pagination_uses_exclusive_market_date(monkeypatch):
     assert stock is not None
     assert read.call_args.args[2] == "2026-01-04"
     assert stock.stock_price_history.day[0].date == "2025-12-29"
-    assert massive.mock_calls == []
 
 
 @pytest.mark.parametrize("timeframe", ["1W", "1M"])
 @pytest.mark.parametrize("before", [None, 1768003200000])
 def test_tw_cold_store_aggregates_provider_daily_bars(monkeypatch, timeframe, before):
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
     svc, _, finmind = _service()
     monkeypatch.setattr(daily_bars, "read_bars", lambda *a: [])
     bars = _bars("2026-01-05", 3)
@@ -311,8 +314,11 @@ def test_tw_cold_store_aggregates_provider_daily_bars(monkeypatch, timeframe, be
                                 .replace(tzinfo=timezone.utc).timestamp() * 1000)}
         for bar in bars
     ]
-    history = SimpleNamespace(day=[], add_record=lambda r: history.day.append(r))
-    svc._fetch_finmind_daily_aggregates("2330", history, timeframe=timeframe, before=before)
+    if before:
+        history = svc.collect_stock_data("2330", timeframe=timeframe, before=before).stock_price_history
+    else:
+        history = SimpleNamespace(day=[], add_record=lambda r: history.day.append(r))
+        svc._fetch_finmind_daily_aggregates("2330", history, timeframe=timeframe)
     assert len(history.day) == 1
     assert history.day[0].open == 100
     assert history.day[0].close == 102
@@ -328,3 +334,235 @@ def test_stored_period_chart_survives_display_name_failure(monkeypatch):
     assert stock is not None and stock.metadata.stock_name == "MU"
     assert len(stock.stock_price_history.day) == 1 and stock.price == 102
     assert massive.mock_calls == finmind.mock_calls == []
+
+
+# ── older chart pages (issue #662) ─────────────────────────────────────────
+#
+# Measured on dev 2026-12-24: 00981A asked for bars before its first bar got that same bar
+# back every time, so the chart never stopped asking; NVDA got a 404 because the minute
+# budget was spent, so the chart stopped for good.
+
+def _ms(date: str, tz) -> int:
+    return int(datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=tz).timestamp() * 1000)
+
+
+def _raw(*aggs, **body):
+    """A Massive HTTP 200 as list_aggs(raw=True) returns it."""
+    rows = [{"t": a.timestamp, "o": a.open, "h": a.high, "l": a.low, "c": a.close, "v": a.volume} for a in aggs]
+    body = {"status": "OK", "resultsCount": len(rows), **({"results": rows} if rows else {}), **body}
+    return SimpleNamespace(status=200, headers={}, data=json.dumps(body).encode())
+
+
+@pytest.fixture
+def empty_store(monkeypatch):
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: [])
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+
+
+def test_tw_page_excludes_the_bar_it_was_asked_from_and_ends(empty_store):
+    svc, _, finmind = _service()
+    finmind.get_daily_aggregates.return_value = []
+    assert svc.collect_stock_data("00981A", timeframe="1D", before=_ms("2025-05-27", timezone.utc)) is None
+    assert finmind.get_daily_aggregates.call_args.kwargs["to_date"] == "2025-05-26"
+
+
+def test_us_page_costs_one_upstream_call_and_excludes_the_bar_it_was_asked_from(empty_store):
+    svc, massive, _ = _service()
+    massive.client.list_aggs.return_value = _raw(_agg("2025-05-29", 139.0), _agg("2025-05-30", 135.0))
+    stock = svc.collect_stock_data("NVDA", timeframe="1D", before=_ms("2025-06-02", daily_bars_ny()))
+    assert [b.date for b in stock.stock_price_history.day] == ["2025-05-29", "2025-05-30"]
+    assert massive.client.list_aggs.call_args.kwargs["to"] == "2025-06-01"
+    assert len(massive.mock_calls) == 1  # no details, snapshot or financials
+
+
+def test_page_covered_by_the_store_makes_no_upstream_call(monkeypatch):
+    svc, massive, finmind = _service()
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: _bars("2024-06-01", 365))
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+    for ticker, tz in (("NVDA", daily_bars_ny()), ("2330", timezone.utc)):
+        stock = svc.collect_stock_data(ticker, timeframe="1D", before=_ms("2025-06-01", tz))
+        assert len(stock.stock_price_history.day) == 365
+    assert massive.mock_calls == [] and finmind.mock_calls == []
+
+
+def test_past_the_massive_plan_window_is_the_end_of_history(empty_store):
+    svc, massive, _ = _service()
+    massive.client.list_aggs.side_effect = RuntimeError(
+        '{"status":"NOT_AUTHORIZED","message":"Your plan doesn\'t include this data timeframe."}')
+    assert svc.collect_stock_data("NVDA", timeframe="1D", before=_ms("2024-12-24", daily_bars_ny())) is None
+
+
+@pytest.mark.parametrize("stored", [
+    [("2024-05-28", 1)],                       # only the far end: 2330 on review of #1040
+    [("2024-05-28", 100), ("2025-04-01", 56)],  # a hole in the middle
+    [("2025-04-01", 56)],                      # only the recent end
+])
+def test_a_store_with_a_hole_is_filled_by_one_request(monkeypatch, stored):
+    svc, _, finmind = _service()
+    held = [bar for start, n in stored for bar in _bars(start, n)]
+    monkeypatch.setattr(daily_bars, "read_bars", lambda *a: held)
+    monkeypatch.setattr(daily_bars, "display_name", lambda t: t)
+    finmind.get_daily_aggregates.return_value = _bars("2024-05-28", 364)
+    stock = svc.collect_stock_data("2330", timeframe="1D", before=_ms("2025-05-27", timezone.utc))
+    days = [b.date for b in stock.stock_price_history.day]
+    assert (len(days), days[0], days[-1]) == (364, "2024-05-28", "2025-05-26")
+    finmind.get_daily_aggregates.assert_called_once()
+
+
+def test_gapless_allows_the_longest_market_closure():
+    # TW 2026: closed after 02-11, open again on 02-23
+    bars = _bars("2026-01-05", 38) + _bars("2026-02-23", 30)
+    assert bars[37]["date"] == "2026-02-11"
+    assert daily_bars.gapless(bars, "2026-01-02", "2026-03-26")
+    assert not daily_bars.gapless(bars, "2026-01-02", "2026-05-01")
+    assert not daily_bars.gapless([], "2026-01-02", "2026-01-05")
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Taipei", "America/New_York"])
+def test_tw_page_keeps_the_trading_date_in_any_host_time_zone(monkeypatch, empty_store, zone):
+    import time
+
+    finmind = FinMindAPIService.__new__(FinMindAPIService)
+    row = {"date": "2025-05-26", "open": 1, "max": 2, "min": 1, "close": 2, "Trading_Volume": 5}
+    monkeypatch.setattr(finmind, "_make_request", lambda params: {"status": 200, "data": [row]}, raising=False)
+    svc = DataCollectionService(massive_service=Mock(), finmind_service=finmind)
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        page = svc.collect_stock_data("2330", timeframe="1D", before=1748304000000)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    bar = page.stock_price_history.day[0]
+    assert (bar.date, bar.timestamp) == ("2025-05-26", _ms("2025-05-26", timezone.utc))
+
+
+@pytest.mark.parametrize("stamp_tz", ["America/New_York", "UTC"])
+@pytest.mark.parametrize("day", ["2026-07-06", "2026-12-07"])  # Mondays, summer and winter time
+def test_us_bar_keeps_its_session_date_however_massive_stamps_midnight(stamp_tz, day):
+    # From 2026-12-07 every US bar was dated a day early: NVDA had bars on three Sundays.
+    from zoneinfo import ZoneInfo
+
+    agg = SimpleNamespace(timestamp=_ms(day, ZoneInfo(stamp_tz)), open=1, high=1, low=1, close=1, volume=1)
+    client = Mock(**{"list_aggs.return_value": [agg]})
+    assert [b["date"] for b in daily_bars.fetch_us_bars(client, "NVDA", day, day, 1)] == [day]
+
+
+def test_other_refusals_are_not_the_end_of_history(empty_store):
+    svc, massive, finmind = _service()
+    denied = RuntimeError('{"status":"NOT_AUTHORIZED","message":"Unknown API Key"}')
+    massive.client.list_aggs.side_effect = denied
+    finmind.get_daily_aggregates.side_effect = denied
+    for ticker in ("NVDA", "2330"):
+        with pytest.raises(HistoryUnavailableError):
+            svc.collect_stock_data(ticker, timeframe="1D", before=1748736000000)
+
+
+def test_upstream_failure_is_not_the_end_of_history(empty_store):
+    svc, massive, finmind = _service()
+    massive.client.list_aggs.side_effect = MassiveAPIError("Massive minute budget spent")
+    finmind.get_daily_aggregates.side_effect = FinMindAPIError("quota")
+    for ticker in ("NVDA", "2330"):
+        with pytest.raises(HistoryUnavailableError):
+            svc.collect_stock_data(ticker, timeframe="1D", before=1748736000000)
+
+
+@pytest.mark.parametrize("body, outcome", [
+    (_raw(_agg("2025-05-30", 135.0)).data, ["2025-05-30"]),
+    (_raw(_agg("2025-05-30", 135.0), status="DELAYED").data, ["2025-05-30"]),
+    (_raw().data, None),
+    (b'{"status":"ERROR","error":"quota"}', HistoryUnavailableError),
+    (b'{"status":"NOT_AUTHORIZED","message":"Unknown API Key"}', HistoryUnavailableError),
+    (b"{}", HistoryUnavailableError),
+    (b"<html>gateway</html>", HistoryUnavailableError),
+    (_raw(resultsCount=7).data, HistoryUnavailableError),
+    (_raw(results=[{"t": 1748577600000}]).data, HistoryUnavailableError),
+    (_raw(_agg("2025-05-30", 135.0), next_url="https://api.example/next").data, HistoryUnavailableError),
+])
+def test_massive_200_responses_through_the_real_sdk(empty_store, body, outcome):
+    from massive import RESTClient
+
+    client = RESTClient(api_key="test")
+    client.client = Mock()
+    client.client.request.side_effect = [SimpleNamespace(status=200, headers={}, data=body)]
+    svc = DataCollectionService(massive_service=SimpleNamespace(client=client), finmind_service=Mock())
+    args = dict(ticker="NVDA", timeframe="1D", before=_ms("2025-06-02", daily_bars_ny()))
+    if outcome is HistoryUnavailableError:
+        with pytest.raises(HistoryUnavailableError):
+            svc.collect_stock_data(**args)
+    else:
+        stock = svc.collect_stock_data(**args)
+        assert (stock and [b.date for b in stock.stock_price_history.day]) == outcome
+    client.client.request.assert_called_once()
+
+
+def _finmind_page(monkeypatch, *rows):
+    finmind = FinMindAPIService.__new__(FinMindAPIService)
+    monkeypatch.setattr(finmind, "_make_request", lambda params: {"status": 200, "data": list(rows)}, raising=False)
+    svc = DataCollectionService(massive_service=Mock(), finmind_service=finmind)
+    page = svc.collect_stock_data("1538", timeframe="1D", before=_ms("2025-06-03", timezone.utc))
+    return page and [(b.date, b.close) for b in page.stock_price_history.day]
+
+
+def _finmind_row(date, price):
+    return {"date": date, "open": price, "max": price, "min": price, "close": price, "Trading_Volume": 1}
+
+
+def test_finmind_page_keeps_only_real_bars_inside_the_window(monkeypatch, empty_store):
+    # 1538 had 39 all-zero sessions in 2025; they are normal, not a malformed response
+    good, halted, late = _finmind_row("2025-05-29", 28.0), _finmind_row("2025-06-02", 0.0), _finmind_row("2025-06-03", 29.0)
+    assert _finmind_page(monkeypatch, good, halted, late) == [("2025-05-29", 28.0)]
+    assert _finmind_page(monkeypatch, halted) is None
+    for bad in ([late], [good, {"date": "2025-06-02"}]):
+        with pytest.raises(HistoryUnavailableError):
+            _finmind_page(monkeypatch, *bad)
+
+
+def test_intraday_views_do_not_page_into_daily_bars():
+    svc, massive, finmind = _service()
+    for ticker in ("NVDA", "2330"):
+        assert svc.collect_stock_data(ticker, timeframe="1H", before=1748736000000) is None
+    assert massive.mock_calls == [] and finmind.mock_calls == []
+
+
+def test_finmind_strict_tells_a_failed_request_from_an_empty_one(monkeypatch):
+    svc = FinMindAPIService.__new__(FinMindAPIService)
+    monkeypatch.setattr(svc, "_make_request", lambda params: None, raising=False)
+    assert svc.get_daily_aggregates("2330") == []
+    with pytest.raises(FinMindAPIError):
+        svc.get_daily_aggregates("2330", strict=True)
+    for malformed in ({"status": 200, "data": None}, {"status": 200},
+                      {"status": 200, "data": [{"date": "not-a-date", "open": 1, "max": 1, "min": 1, "close": 1}]},
+                      {"status": 200, "data": [{"date": "2025-06-02"}]},
+                      {"status": 200, "data": [{"date": "2025-06-02", "open": 1, "max": 1, "min": 1, "close": None}]}):
+        monkeypatch.setattr(svc, "_make_request", lambda params: malformed, raising=False)
+        assert svc.get_daily_aggregates("2330") == []
+        with pytest.raises((FinMindAPIError, KeyError, TypeError, ValueError)):
+            svc.get_daily_aggregates("2330", strict=True)
+    monkeypatch.setattr(svc, "_make_request", lambda params: {"status": 200, "data": []}, raising=False)
+    assert svc.get_daily_aggregates("2330", strict=True) == []
+
+
+@pytest.mark.parametrize("upstream, status", [
+    (lambda **k: _raw(_agg("2025-05-30", 135.0)), 200),
+    (lambda **k: _raw(), 404),
+    (Mock(side_effect=MassiveAPIError("Massive minute budget spent")), 503),
+])
+def test_older_page_status_codes(monkeypatch, empty_store, upstream, status):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.routers import stock as router
+    from src.services.stock import StockService
+
+    svc, massive, _ = _service()
+    massive.client.list_aggs = upstream
+    monkeypatch.setattr(router, "stock_service", StockService(data_collection_service=svc))
+    monkeypatch.setattr(router, "_canonical_tw_ticker", lambda t: t)
+    app = FastAPI()
+    app.include_router(router.router)
+    # 1Y: the service's date filter counts back from today and must not empty an old page
+    r = TestClient(app).get("/api/stocks/NVDA", params={"timeframe": "1Y", "before": 1748736000000})
+    assert r.status_code == status
+    if status == 200:
+        assert [p["date"] for p in r.json()["chartData"]] == ["2025-05-30"]

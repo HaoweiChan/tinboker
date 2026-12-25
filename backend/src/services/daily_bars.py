@@ -18,11 +18,11 @@ Sync on purpose: callers already run inside ``run_in_executor``.
 """
 
 import asyncio
+import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -35,6 +35,9 @@ US_TAIL_DAYS = 14
 # The window's first day can fall on a weekend or a holiday run (Lunar New Year closes TW
 # for about a week), so a store "covers" a window whose first bar is at most this late.
 COVERAGE_SLACK_DAYS = 10
+# Longest run without a session inside a complete store. TW closes up to 12 days for Lunar
+# New Year, and every one-year window contains one.
+MAX_GAP_DAYS = 14
 
 
 def _day(d: str) -> datetime:
@@ -85,6 +88,16 @@ def aggregate(bars: List[Dict[str, Any]], timeframe: Optional[str]) -> List[Dict
 
 def covers(bars: List[Dict[str, Any]], from_date: str) -> bool:
     return bool(bars) and _day(bars[0]["date"]) <= _day(from_date) + timedelta(days=COVERAGE_SLACK_DAYS)
+
+
+def gapless(bars: List[Dict[str, Any]], from_date: str, to_date: str) -> bool:
+    """Whether the store holds the whole window, unlike ``covers``, which only checks its
+    start (the live chart always re-fetches the recent end).
+
+    ponytail: a hole shorter than MAX_GAP_DAYS goes unnoticed; compare against a trading
+    calendar if that ever matters."""
+    days = [_day(d) for d in (from_date, *(b["date"] for b in bars), to_date)]
+    return bool(bars) and all((b - a).days <= MAX_GAP_DAYS for a, b in zip(days, days[1:]))
 
 
 def fetch_from(bars: List[Dict[str, Any]], from_date: str, to_date: str, *, us: bool) -> str:
@@ -142,17 +155,35 @@ def display_name(ticker: str) -> Optional[str]:
     return None
 
 
-_NEW_YORK = ZoneInfo("America/New_York")
+def _checked_aggs(resp: Any) -> List[Any]:
+    """The bars in a raw Massive response; raises unless it is a complete, successful one.
+    The SDK's own iterator ends quietly on an error body or bad JSON sent with a 200."""
+    from massive.rest.models import Agg
+
+    body = json.loads(resp.data)
+    results = body.get("results") or []
+    if (body.get("status") not in ("OK", "DELAYED") or body.get("next_url")
+            or (not results and body.get("resultsCount"))):
+        raise ValueError(f"Unusable Massive response: {str(body)[:300]}")
+    aggs = [Agg.from_dict(r) for r in results]
+    if not all(isinstance(p, (int, float)) for a in aggs for p in (a.open, a.high, a.low, a.close)):
+        raise ValueError("Massive bar without a price")
+    return aggs
 
 
-def fetch_us_bars(client: Any, ticker: str, from_date: str, to_date: str, limit: int) -> List[Dict[str, Any]]:
-    """Daily bars from Massive as plain dicts, dated in New York (Massive stamps a daily
-    bar at the session's local midnight)."""
+def fetch_us_bars(client: Any, ticker: str, from_date: str, to_date: str, limit: int,
+                  strict: bool = False) -> List[Dict[str, Any]]:
+    """Daily bars from Massive as plain dicts, dated in UTC. Massive stamped a daily bar at
+    New York midnight until 2026-12-04 and, from what the dates show, at UTC midnight since;
+    both are the session's date in UTC, while New York reads the second as the day before.
+    ``strict`` raises on a response that is not a complete, successful one, where the SDK
+    would report no bars."""
+    query = dict(ticker=ticker, multiplier=1, timespan="day", from_=from_date, to=to_date, limit=limit)
     return [
-        {"date": datetime.fromtimestamp(a.timestamp / 1000, tz=_NEW_YORK).strftime("%Y-%m-%d"),
+        {"date": datetime.fromtimestamp(a.timestamp / 1000, tz=timezone.utc).strftime("%Y-%m-%d"),
          "open": a.open, "high": a.high, "low": a.low, "close": a.close,
          "volume": int(getattr(a, "volume", 0) or 0)}
-        for a in client.list_aggs(ticker=ticker, multiplier=1, timespan="day", from_=from_date, to=to_date, limit=limit)
+        for a in (_checked_aggs(client.list_aggs(**query, raw=True)) if strict else client.list_aggs(**query))
     ]
 
 
