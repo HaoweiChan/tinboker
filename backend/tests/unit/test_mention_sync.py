@@ -33,15 +33,26 @@ def session():
     db.close()
 
 
+def _seed_sessions(db, dates: list[str]):
+    """Make `dates` sessions of both markets: windows count the calendar tickers' bars."""
+    for ticker in ms.CALENDAR_TICKER.values():
+        have = {d for (d,) in db.query(StockDailyOHLC.date).filter(StockDailyOHLC.ticker == ticker)}
+        db.add_all(StockDailyOHLC(ticker=ticker, date=d, close=1.0) for d in dates if d not in have)
+    db.commit()
+
+
 def _seed_closes(db, ticker: str, start: str, closes: list[float]):
     """Insert consecutive weekday closes starting at `start` (YYYY-MM-DD)."""
+    dates = []
     day = datetime.strptime(start, "%Y-%m-%d")
     for close in closes:
         while day.weekday() >= 5:  # skip Sat/Sun like real close data
             day += timedelta(days=1)
-        db.add(StockDailyClose(ticker=ticker, date=day.strftime("%Y-%m-%d"), close=close))
+        dates.append(day.strftime("%Y-%m-%d"))
+        db.add(StockDailyClose(ticker=ticker, date=dates[-1], close=close))
         day += timedelta(days=1)
     db.commit()
+    _seed_sessions(db, dates)
 
 
 # ── compute_trading_day_returns ──────────────────────────────────────────
@@ -74,6 +85,30 @@ def test_window_returns_weekend_mention_uses_prior_close(session):
     out = ms.compute_trading_day_returns(session, "2330", "2026-01-11")
     assert out["baseline_close"] == 110.0  # Friday 01-09
     assert out["r1d"] == pytest.approx(10.0)  # Monday 01-12 close 121
+
+
+def test_a_gap_in_the_closes_does_not_shift_the_window(session):
+    """The 5th session has a close, the 1st does not: r1d must not borrow a later one."""
+    _seed_closes(session, "2330", "2026-01-05", [1.0] * 8)  # Mon 01-05 .. Wed 01-14
+    session.add_all(StockDailyClose(ticker="00981A", date=d, close=c) for d, c in [
+        ("2026-01-05", 100.0), ("2026-01-08", 103.0), ("2026-01-12", 105.0), ("2026-01-13", 106.0)])
+    session.commit()
+    out = ms.compute_trading_day_returns(session, "00981A", "2026-01-05")
+    assert out["r1d"] is None  # 01-06 is missing; the next stored close is 01-08
+    assert out["r5d"] == 5.0   # 01-12, although it is only the 2nd stored close
+
+    # A stray weekend row is not a session either.
+    session.add(StockDailyClose(ticker="00981A", date="2026-01-10", close=150.0))
+    session.commit()
+    assert ms.compute_trading_day_returns(session, "00981A", "2026-01-09")["r1d"] == pytest.approx(1.94)
+
+
+def test_windows_stay_empty_before_the_calendar_starts(session):
+    session.add_all(StockDailyClose(ticker="2454", date=f"2024-09-{d}", close=100.0) for d in (10, 13))
+    session.commit()
+    _seed_closes(session, "2330", "2024-09-13", [1.0, 1.0])
+    out = ms.compute_trading_day_returns(session, "2454", "2024-09-10")
+    assert out["baseline_close"] == 100.0 and out["r1d"] is None
 
 
 def test_window_returns_no_close_data(session):
@@ -384,12 +419,15 @@ def test_compute_sector_snapshots_averages_members(session):
 
 def _seed_ohlc(db, ticker: str, start: str, closes: list[float]):
     day = datetime.strptime(start, "%Y-%m-%d")
+    dates = []
     for close in closes:
         while day.weekday() >= 5:
             day += timedelta(days=1)
-        db.add(StockDailyOHLC(ticker=ticker, date=day.strftime("%Y-%m-%d"), close=close, source="twse"))
+        dates.append(day.strftime("%Y-%m-%d"))
+        db.add(StockDailyOHLC(ticker=ticker, date=dates[-1], close=close, source="twse"))
         day += timedelta(days=1)
     db.commit()
+    _seed_sessions(db, dates)
 
 
 def test_window_returns_read_the_whole_market_ohlc_table_too(session):
