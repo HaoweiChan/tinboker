@@ -430,6 +430,53 @@ def test_old_mentions_get_snapshots_even_past_the_per_cycle_limit(session):
     assert ms.compute_ticker_snapshots(session, limit=1) == 0  # both complete → nothing to do
 
 
+def test_a_due_window_is_scored_before_mentions_with_nothing_new(session):
+    """Newest first let mentions that could not have a new return yet fill every cycle,
+    so an older one whose 60-day window had elapsed was never scored again."""
+    now = datetime.utcnow()
+    _seed_closes(session, "2330", (now - timedelta(days=100)).strftime("%Y-%m-%d"), [100.0] * 70)
+    due = _mention(session, "2330", now - timedelta(days=95), "due")
+    waiting = [_mention(session, "2330", now - timedelta(days=30 + i), f"waiting{i}") for i in range(3)]
+    session.add_all([TickerPerformanceSnapshot(
+        mention_id=m.id, ticker="2330", mention_date="2026-01-01", baseline_close=100.0,
+        r1d=0.0, r5d=0.0, r20d=0.0, computed_at=now - timedelta(days=1),
+    ) for m in [due, *waiting]])
+    session.commit()
+    assert ms.compute_ticker_snapshots(session, limit=1) == 1
+    assert session.query(TickerPerformanceSnapshot).filter_by(mention_id=due.id).one().r60d == 0.0
+
+
+def test_mentions_that_never_complete_take_turns(session):
+    """The same rows must not win every cycle: least recently scored goes first."""
+    now = datetime.utcnow()
+    for i in range(3):
+        _mention(session, "2330", now - timedelta(days=10 + i), f"m{i}")  # no closes at all
+    for _ in range(3):
+        assert ms.compute_ticker_snapshots(session, limit=1) == 1
+    assert session.query(TickerPerformanceSnapshot).count() == 3
+    first, second = (
+        session.query(TickerPerformanceSnapshot).order_by(TickerPerformanceSnapshot.computed_at).limit(2).all()
+    )
+    before = second.computed_at
+    ms.compute_ticker_snapshots(session, limit=1)
+    session.refresh(first)
+    session.refresh(second)
+    assert first.computed_at > second.computed_at == before
+
+
+def test_an_incomplete_snapshot_past_the_horizon_is_still_scored(session):
+    """A mention that aged past the horizon while waiting used to be dropped for good."""
+    _seed_closes(session, "2330", "2025-09-01", [100.0] * 70)
+    m = _mention(session, "2330", datetime(2025, 9, 1), "old")
+    session.add(TickerPerformanceSnapshot(
+        mention_id=m.id, ticker="2330", mention_date="2025-09-01", baseline_close=100.0,
+        r1d=0.0, r5d=0.0, r20d=0.0, computed_at=datetime(2025, 11, 1),
+    ))
+    session.commit()
+    assert ms.compute_ticker_snapshots(session) == 1
+    assert session.query(TickerPerformanceSnapshot).one().r60d == 0.0
+
+
 def test_a_snapshot_without_price_data_is_retried_once_closes_arrive(session):
     """A mention older than the recompute horizon whose snapshot has no baseline was
     frozen forever; a later history backfill must be able to fill it."""
