@@ -37,6 +37,10 @@ TRADING_WINDOWS = (1, 5, 20, 60)
 # probably never fills, so the mention only gets the capacity younger ones leave over.
 RECOMPUTE_HORIZON_DAYS = 130
 
+# These tickers have a stock_daily_ohlc bar on every session of their market, so their
+# dates are the trading calendar (2330 from 2025-08-04, AAPL from 2019-11-05).
+CALENDAR_TICKER = {"TW": "2330", "US": "AAPL"}
+
 # How far back each sync cycle looks for new mentions.
 SYNC_LOOKBACK_DAYS = 400
 _MACRO_CLAIM_KEYS = ("display_name", "level_quoted", "direction_expected", "claim", "reasons",
@@ -444,12 +448,31 @@ def _is_price_break(prev: float, cur: float) -> bool:
     return prev > 0 and cur > 0 and not (PRICE_BREAK_BAND[0] <= cur / prev <= PRICE_BREAK_BAND[1])
 
 
+def _sessions_after(db: Session, market: str, since: str, mention_date: str) -> List[str]:
+    """The market's session dates after ``mention_date``, ascending. Empty when the
+    calendar has no session between ``since`` and ``mention_date`` either: it does not
+    reach back that far, so its first date would not be the first session."""
+    # ponytail: one short indexed read per scored ticker; cache the dates per cycle if the
+    # snapshot pass gets slow.
+    dates = [d for (d,) in (
+        db.query(StockDailyOHLC.date)
+        .filter(StockDailyOHLC.ticker == CALENDAR_TICKER.get(market), StockDailyOHLC.date >= since)
+        .order_by(StockDailyOHLC.date)
+        .limit(TRADING_WINDOWS[-1] + 8)  # ``since`` is 7 days back: 8 dates at most before the first
+    )]
+    if not dates or dates[0] > mention_date:
+        return []
+    return [d for d in dates if d > mention_date]
+
+
 def compute_trading_day_returns(db: Session, ticker: str, mention_date: str) -> dict:
     """Baseline close + rN percent returns for the given (ticker, mention date).
 
     Baseline = last close on/before mention_date (7-day lookback covers holiday
-    stretches). rN = Nth stored trading date strictly after the baseline date.
-    Windows without data yet stay None.
+    stretches). rN = the ticker's close on the market's Nth session after mention_date.
+    A window with no close on that exact session stays None: counting the ticker's own
+    rows instead ran past gaps in its history, so 00981A's 60-day return for 2026-06-04
+    was priced on 12-02 rather than 08-31.
     """
     out: dict[str, Any] = {"baseline_close": None, "price_break_date": None}
     for n in TRADING_WINDOWS:
@@ -458,26 +481,29 @@ def compute_trading_day_returns(db: Session, ticker: str, mention_date: str) -> 
         datetime.strptime(mention_date, "%Y-%m-%d") - timedelta(days=7)
     ).strftime("%Y-%m-%d")
     baseline: Optional[float] = None
-    following: List[tuple] = []
+    following: dict[str, float] = {}
     for date, close in _closes_from(db, ticker, window_start):
         if date <= mention_date:
             baseline = close
         else:
-            following.append((date, close))
+            following[date] = close
     if not baseline or baseline <= 0:
         return out
     out["baseline_close"] = baseline
     # Windows that reach the first break would compare pre- and post-split prices.
-    break_at = len(following)
     prev = baseline
-    for i, (date, close) in enumerate(following):
+    for date, close in following.items():
         if _is_price_break(prev, close):
-            break_at, out["price_break_date"] = i, date
+            out["price_break_date"] = date
             break
         prev = close
+    sessions = _sessions_after(db, infer_market(ticker), window_start, mention_date)
     for n in TRADING_WINDOWS:
-        if n <= break_at and len(following) >= n and following[n - 1][1]:
-            out[f"r{n}d"] = round((following[n - 1][1] - baseline) / baseline * 100, 2)
+        if len(sessions) < n:
+            break
+        day = sessions[n - 1]
+        if following.get(day) and not (out["price_break_date"] and day >= out["price_break_date"]):
+            out[f"r{n}d"] = round((following[day] - baseline) / baseline * 100, 2)
     return out
 
 
