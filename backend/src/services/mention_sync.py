@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any, List, Optional
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, case, or_, text
 from sqlalchemy.orm import Session
 
 from src.database.postgres import get_session
@@ -33,9 +33,13 @@ logger = logging.getLogger(__name__)
 # Trading-day windows required by TKB-001 (rN = Nth trading day after baseline).
 TRADING_WINDOWS = (1, 5, 20, 60)
 
-# 60 trading days ≈ 85–90 calendar days; past this a mention's missing windows
-# are treated as permanently unavailable (no more recomputes).
+# 60 trading days ≈ 85–90 calendar days; past this a window that is still missing
+# probably never fills, so the mention only gets the capacity younger ones leave over.
 RECOMPUTE_HORIZON_DAYS = 130
+
+# These tickers have a stock_daily_ohlc bar on every session of their market, so their
+# dates are the trading calendar (2330 from 2025-08-04, AAPL from 2019-11-05).
+CALENDAR_TICKER = {"TW": "2330", "US": "AAPL"}
 
 # How far back each sync cycle looks for new mentions.
 SYNC_LOOKBACK_DAYS = 400
@@ -444,12 +448,31 @@ def _is_price_break(prev: float, cur: float) -> bool:
     return prev > 0 and cur > 0 and not (PRICE_BREAK_BAND[0] <= cur / prev <= PRICE_BREAK_BAND[1])
 
 
+def _sessions_after(db: Session, market: str, since: str, mention_date: str) -> List[str]:
+    """The market's session dates after ``mention_date``, ascending. Empty when the
+    calendar has no session between ``since`` and ``mention_date`` either: it does not
+    reach back that far, so its first date would not be the first session."""
+    # ponytail: one short indexed read per scored ticker; cache the dates per cycle if the
+    # snapshot pass gets slow.
+    dates = [d for (d,) in (
+        db.query(StockDailyOHLC.date)
+        .filter(StockDailyOHLC.ticker == CALENDAR_TICKER.get(market), StockDailyOHLC.date >= since)
+        .order_by(StockDailyOHLC.date)
+        .limit(TRADING_WINDOWS[-1] + 8)  # ``since`` is 7 days back: 8 dates at most before the first
+    )]
+    if not dates or dates[0] > mention_date:
+        return []
+    return [d for d in dates if d > mention_date]
+
+
 def compute_trading_day_returns(db: Session, ticker: str, mention_date: str) -> dict:
     """Baseline close + rN percent returns for the given (ticker, mention date).
 
     Baseline = last close on/before mention_date (7-day lookback covers holiday
-    stretches). rN = Nth stored trading date strictly after the baseline date.
-    Windows without data yet stay None.
+    stretches). rN = the ticker's close on the market's Nth session after mention_date.
+    A window with no close on that exact session stays None: counting the ticker's own
+    rows instead ran past gaps in its history, so 00981A's 60-day return for 2026-06-04
+    was priced on 12-02 rather than 08-31.
     """
     out: dict[str, Any] = {"baseline_close": None, "price_break_date": None}
     for n in TRADING_WINDOWS:
@@ -458,40 +481,51 @@ def compute_trading_day_returns(db: Session, ticker: str, mention_date: str) -> 
         datetime.strptime(mention_date, "%Y-%m-%d") - timedelta(days=7)
     ).strftime("%Y-%m-%d")
     baseline: Optional[float] = None
-    following: List[tuple] = []
+    following: dict[str, float] = {}
     for date, close in _closes_from(db, ticker, window_start):
         if date <= mention_date:
             baseline = close
         else:
-            following.append((date, close))
+            following[date] = close
     if not baseline or baseline <= 0:
         return out
     out["baseline_close"] = baseline
     # Windows that reach the first break would compare pre- and post-split prices.
-    break_at = len(following)
     prev = baseline
-    for i, (date, close) in enumerate(following):
+    for date, close in following.items():
         if _is_price_break(prev, close):
-            break_at, out["price_break_date"] = i, date
+            out["price_break_date"] = date
             break
         prev = close
+    sessions = _sessions_after(db, infer_market(ticker), window_start, mention_date)
     for n in TRADING_WINDOWS:
-        if n <= break_at and len(following) >= n and following[n - 1][1]:
-            out[f"r{n}d"] = round((following[n - 1][1] - baseline) / baseline * 100, 2)
+        if len(sessions) < n:
+            break
+        day = sessions[n - 1]
+        if following.get(day) and not (out["price_break_date"] and day >= out["price_break_date"]):
+            out[f"r{n}d"] = round((following[day] - baseline) / baseline * 100, 2)
     return out
 
 
 def _mentions_needing_snapshot(db: Session, mention_type: str, snap_model, no_data_col, limit: int):
-    """Mentions whose snapshot is missing, has no price data yet (``no_data_col`` is
-    NULL/0 — closes may have been backfilled since), or is incomplete and still young
-    enough for a window to fill. Newest first, capped per cycle.
+    """Up to ``limit`` mentions whose snapshot is missing, has no price data yet
+    (``no_data_col`` is NULL/0 — closes may have been backfilled since) or is incomplete.
 
-    The previous shape — "the newest ``limit`` mentions, skip the done ones" — meant a
-    mention older than the newest 2,000 never got a snapshot at all: 11,000 of the
-    13,750 rows on 2026-09-06 had none. Selecting the needy ones lets every cycle
-    chew through the backlog instead."""
-    horizon = datetime.utcnow() - timedelta(days=RECOMPUTE_HORIZON_DAYS)
-    incomplete = or_(*[getattr(snap_model, f"r{n}d").is_(None) for n in TRADING_WINDOWS])
+    Young mentions with a window that may have elapsed go first; the rest share what is
+    left. Both groups go least recently scored first, so every needy mention gets a turn.
+    Newest first did not: mentions with nothing new to score filled every cycle, and by
+    2026-12-26 some 2,000 with a window ready to score had waited since early November."""
+    now = datetime.utcnow()
+    windows = [(n, getattr(snap_model, f"r{n}d")) for n in TRADING_WINDOWS]
+    # n sessions span at least n // 5 * 7 - 2 calendar days (a Sunday mention to a Friday
+    # close); one more off for the time of day. A missing snapshot has every window NULL.
+    due = and_(
+        ContentMention.mentioned_at >= now - timedelta(days=RECOMPUTE_HORIZON_DAYS),
+        or_(*[
+            and_(col.is_(None), ContentMention.mentioned_at <= now - timedelta(days=n // 5 * 7 - 3))
+            for n, col in windows
+        ]),
+    )
     return (
         db.query(ContentMention)
         .outerjoin(snap_model, snap_model.mention_id == ContentMention.id)
@@ -500,9 +534,13 @@ def _mentions_needing_snapshot(db: Session, mention_type: str, snap_model, no_da
             snap_model.id.is_(None),
             no_data_col.is_(None),
             no_data_col == 0,
-            and_(incomplete, ContentMention.mentioned_at >= horizon),
+            *[col.is_(None) for _, col in windows],
         ))
-        .order_by(ContentMention.mentioned_at.desc())
+        .order_by(
+            case((due, 0), else_=1),
+            snap_model.computed_at.asc().nullsfirst(),
+            ContentMention.mentioned_at.desc(),
+        )
         .limit(limit)
         .all()
     )
@@ -604,8 +642,8 @@ def detect_price_breaks(db: Session, since: str) -> List[tuple]:
 def rescore_price_break_snapshots(db: Session) -> dict:
     """Re-score snapshots whose mention sits within 60 trading days before a detected
     break and that were scored without seeing it (``price_break_date`` NULL). Scoring
-    stamps the break date, so each row is re-scored once. Young incomplete rows are
-    re-scored by the normal pass anyway; this reaches the completed history.
+    stamps the break date, so each row is re-scored once. Incomplete rows are re-scored
+    by the normal pass anyway; this reaches the completed history.
 
     ponytail: a candidate whose break lies past its 60th close still gets the date
     stamped (the scan runs to today), so nothing loops; a break visible only in
