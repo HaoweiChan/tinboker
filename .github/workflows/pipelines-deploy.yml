@@ -221,16 +221,12 @@ jobs:
             systemctl enable podcast-api
             systemctl restart podcast-api
             
-            echo "→ Restarting tinboker-news.timer..."
-            systemctl enable tinboker-news.timer
-            # restart, not enable --now: an already-active timer keeps its old schedule.
-            systemctl restart tinboker-news.timer
-
-            # enable --now arms the timer without running the ingest; the unit is
-            # oneshot and fires on its own schedule.
-            echo "→ Arming tinboker-podcast-ingest.timer..."
-            systemctl enable --now tinboker-podcast-ingest.timer
-            systemctl list-timers tinboker-podcast-ingest.timer --no-pager || true
+            # Ingestion moved to the Mac mini (local Whisper + Claude subscription), and this
+            # host is switched off on 2027-01-22. Nothing here may spend on OpenRouter or Groq
+            # again: the episode watcher is off in configs/default.yaml, these are the timers.
+            # A run already in progress is left to finish.
+            echo "→ Stopping the news and podcast ingest timers..."
+            systemctl disable --now tinboker-news.timer tinboker-podcast-ingest.timer
 
             # Retires MP3s past PODCAST_MP3_RETENTION_DAYS (90) in bounded batches; ids in
             # scripts/mp3_retention_keep.txt are kept. --no-block: a batch takes minutes and
