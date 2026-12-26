@@ -100,7 +100,9 @@ pipeline:
 # Episode watcher — polls feeds for new episodes and auto-triggers the pipeline.
 # Runs as an async background task inside the podcast-api FastAPI app.
 watcher:
-  enabled: true
+  # Off: new episodes are ingested on the Mac mini. A failing run here would also
+  # re-transcribe the same episode on Groq every poll.
+  enabled: false
   poll_interval_minutes: 10   # how often to check feeds
   max_concurrent: 1           # max episodes processing in parallel
   episodes_per_show: 3        # latest N episodes to check per show per cycle
