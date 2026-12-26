@@ -93,6 +93,18 @@ _CHUNK_THRESHOLD = 1200  # sentences; at or below this -> single call (unchanged
 _CHUNK_SIZE = 800        # sentences per chunk on the long-episode path
 
 
+def _invoke_events(state: PipelineState) -> list:
+    """Ask for the events of ``state``'s sentences; no events at all is a failed reply.
+
+    Every sentence belongs to some event, ads and small talk included. Carrying on with
+    none makes the writer invent a generic article that passes the persistability gate.
+    """
+    events = _raw_events(invoke_json("extractor", build_messages(state)))
+    if not events and state.get("sentences"):
+        raise ValueError(f"extractor returned no events for {len(state['sentences'])} sentences")
+    return events
+
+
 def _extract_chunked(state: PipelineState, sentences: list) -> list[dict[str, Any]]:
     """Extract events for a long transcript by chunking sentence positions.
 
@@ -110,7 +122,7 @@ def _extract_chunked(state: PipelineState, sentences: list) -> list[dict[str, An
         batch = sentences[offset:offset + _CHUNK_SIZE]
         local = [{**s, "index": i} for i, s in enumerate(batch)]
         sub_state = {**state, "sentences": local}
-        for ev in _raw_events(invoke_json("extractor", build_messages(sub_state))):
+        for ev in _invoke_events(sub_state):
             if isinstance(ev, dict):
                 ev = dict(ev)
                 if isinstance(ev.get("start_index"), int):
@@ -132,5 +144,4 @@ def extract_events(state: PipelineState) -> dict[str, Any]:
     if len(sentences) > _CHUNK_THRESHOLD:
         merged = _extract_chunked(state, sentences)
         return {"events": [_normalize_event(ev) for ev in merged]}
-    result = invoke_json("extractor", build_messages(state))
-    return postprocess(result, state)
+    return postprocess(_invoke_events(state), state)
