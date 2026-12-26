@@ -594,6 +594,33 @@ def test_rescore_reaches_completed_snapshots_scored_before_the_fix(session):
         "price_break_ticker_rescored": 0, "price_break_sector_rescored": 0}
 
 
+def test_rescore_queries_do_not_grow_with_the_number_of_breaks(session):
+    """Most breaks are on tickers no one mentioned; a query for each kept the CPU busy
+    for ten minutes per cycle."""
+    _seed_ohlc(session, "6669", "2026-08-20", WIWYNN)
+    for i in range(20):
+        _seed_ohlc(session, f"90{i:02d}", "2026-08-20", WIWYNN)
+    # Break on 09-02: the day before and 100 days before reach it, the day itself and 101 do not.
+    for day in ("2026-09-02", "2026-09-01", "2026-05-25", "2026-05-24"):
+        when = datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=2)
+        t = _add_mention(session, f"t{day}", mention_type="ticker", ticker="6669", mentioned_at=when)
+        s = _add_mention(session, f"s{day}", mention_type="sector", exposure_id="ai_server",
+                         mentioned_at=when, payload={"members": ["3008", "6669"]})
+        session.add_all([
+            TickerPerformanceSnapshot(mention_id=t.id, ticker="6669", mention_date=day),
+            SectorPerformanceSnapshot(mention_id=s.id, exposure_id="ai_server", mention_date=day),
+        ])
+    session.commit()
+    scored, reads = [], []
+    event.listen(session.get_bind(), "before_cursor_execute", lambda *a: reads.append(a[2]))
+    with pytest.MonkeyPatch.context() as mp:
+        for kind in ("ticker", "sector"):
+            mp.setattr(ms, f"_score_{kind}_mention", lambda db, m: scored.append(m.mention_key))
+        ms.rescore_price_break_snapshots(session)
+    assert sorted(scored) == ["s2026-05-25", "s2026-09-01", "t2026-05-25", "t2026-09-01"]
+    assert len(reads) == 5  # breaks, then per kind: unstamped rows, mentions to score
+
+
 @pytest.mark.parametrize("mention_type", ["ticker", "sector"])
 def test_sync_mentions_reconciles_removed_and_empty_sources(session, monkeypatch, mention_type):
     now = datetime.utcnow() - timedelta(days=2)
