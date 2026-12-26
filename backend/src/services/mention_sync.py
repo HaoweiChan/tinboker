@@ -645,43 +645,51 @@ def rescore_price_break_snapshots(db: Session) -> dict:
     stamps the break date, so each row is re-scored once. Incomplete rows are re-scored
     by the normal pass anyway; this reaches the completed history.
 
+    The snapshots are read once and matched to the breaks here. A query per break loaded
+    every sector mention of its last 100 days each time: with 3,322 breaks, about ten
+    minutes of full CPU per cycle.
+
     ponytail: a candidate whose break lies past its 60th close still gets the date
     stamped (the scan runs to today), so nothing loops; a break visible only in
     stock_daily_ohlc but overridden by stock_daily_closes re-scores each cycle."""
-    since = (datetime.utcnow() - timedelta(days=SYNC_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    tickers, sectors = 0, 0
+    now = datetime.utcnow()
+    since = (now - timedelta(days=SYNC_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    oldest = (now - timedelta(days=SYNC_LOOKBACK_DAYS + PRICE_BREAK_REACH_DAYS)).strftime("%Y-%m-%d")
+    breaks: dict[str, List[str]] = {}
     for ticker, break_date in detect_price_breaks(db, since):
-        lo = (
-            datetime.strptime(break_date, "%Y-%m-%d") - timedelta(days=PRICE_BREAK_REACH_DAYS)
+        breaks.setdefault(ticker, []).append(break_date)
+
+    def reaches_break(mention_date: str, tickers: List[str]) -> bool:
+        dates = [d for t in tickers for d in breaks.get(t, ())]
+        if not dates:
+            return False
+        last = (
+            datetime.strptime(mention_date, "%Y-%m-%d") + timedelta(days=PRICE_BREAK_REACH_DAYS)
         ).strftime("%Y-%m-%d")
-        ticker_rows = (
-            db.query(ContentMention)
-            .join(TickerPerformanceSnapshot, TickerPerformanceSnapshot.mention_id == ContentMention.id)
-            .filter(TickerPerformanceSnapshot.ticker == ticker,
-                    TickerPerformanceSnapshot.price_break_date.is_(None),
-                    TickerPerformanceSnapshot.mention_date >= lo,
-                    TickerPerformanceSnapshot.mention_date < break_date)
+        return any(mention_date < d <= last for d in dates)
+
+    def unstamped(snap_model, *columns):
+        return (
+            db.query(snap_model.mention_id, snap_model.mention_date, *columns)
+            .join(ContentMention, ContentMention.id == snap_model.mention_id)
+            .filter(snap_model.price_break_date.is_(None), snap_model.mention_date >= oldest)
             .all()
         )
-        for mention in ticker_rows:
-            _score_ticker_mention(db, mention)
-        # Members live in the mention payload, so the membership filter runs here.
-        sector_rows = [
-            m for m in (
-                db.query(ContentMention)
-                .join(SectorPerformanceSnapshot, SectorPerformanceSnapshot.mention_id == ContentMention.id)
-                .filter(SectorPerformanceSnapshot.price_break_date.is_(None),
-                        SectorPerformanceSnapshot.mention_date >= lo,
-                        SectorPerformanceSnapshot.mention_date < break_date)
-                .all()
-            ) if ticker in _sector_members(m)
-        ]
-        for mention in sector_rows:
-            _score_sector_mention(db, mention)
-        db.commit()
-        tickers += len(ticker_rows)
-        sectors += len(sector_rows)
-    return {"price_break_ticker_rescored": tickers, "price_break_sector_rescored": sectors}
+
+    ticker_ids = [
+        r.mention_id for r in unstamped(TickerPerformanceSnapshot, TickerPerformanceSnapshot.ticker)
+        if reaches_break(r.mention_date, [r.ticker])
+    ]
+    # Members live in the mention payload, so the membership filter runs here.
+    sector_ids = [
+        r.mention_id for r in unstamped(SectorPerformanceSnapshot, ContentMention.payload)
+        if reaches_break(r.mention_date, _sector_members(r))
+    ]
+    for ids, score in ((ticker_ids, _score_ticker_mention), (sector_ids, _score_sector_mention)):
+        for mention in db.query(ContentMention).filter(ContentMention.id.in_(ids)).all():
+            score(db, mention)
+    db.commit()
+    return {"price_break_ticker_rescored": len(ticker_ids), "price_break_sector_rescored": len(sector_ids)}
 
 
 def sync_macro_mentions(db: Session, days: int = SYNC_LOOKBACK_DAYS) -> int:
