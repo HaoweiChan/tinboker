@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 from src.podcast.content_builder.nodes import extractor
 
 
@@ -54,7 +55,7 @@ def test_long_transcript_reindexes_each_chunk_to_local_zero_based():
     def _capture(role, messages):
         # Recover the chunk size from the rendered user message is overkill; instead
         # assert via the sub_state path by spying on build_messages below.
-        return {"events": []}
+        return {"events": [{"start_index": 0, "end_index": 5, "segment_type": "analysis"}]}
 
     real_build = extractor.build_messages
 
@@ -69,3 +70,13 @@ def test_long_transcript_reindexes_each_chunk_to_local_zero_based():
 
     # 1700 sentences -> chunks at 0, 800, 1600; each chunk's local index starts at 0.
     assert seen_first_indices == [0, 0, 0]
+
+
+@pytest.mark.parametrize("count", [3, 1700])
+@pytest.mark.parametrize("reply", [{"events": []}, {}, [], {"start_index": 0, "end_index": 1}])
+def test_transcript_without_any_event_is_an_error(count, reply):
+    # Going on would publish an invented article: the writer gets nothing to write about.
+    state = {"sentences": _sentences(count), "source": "X", "episode_title": "E"}
+    with patch.object(extractor, "invoke_json", return_value=reply), \
+         pytest.raises(ValueError, match="no events"):
+        extractor.extract_events(state)

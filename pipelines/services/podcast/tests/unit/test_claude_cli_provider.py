@@ -73,13 +73,23 @@ def test_draft_that_forbids_the_provider_never_spawns_the_cli(cli):
     ('{"a": [1]}\n**Note** done', {"a": [1]}),
 ])
 def test_json_survives_surrounding_prose(text, expected):
-    assert llm._parse_json(text) == expected
+    assert llm._parse_json(text, allow_prose=True) == expected
+
+
+def test_other_providers_retry_a_reply_with_more_than_one_json_value(monkeypatch):
+    monkeypatch.setattr(llm, "_LLM_OVERRIDES", {})
+    monkeypatch.setenv("EXTRACTOR_MODEL", "openrouter:some/model")
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+    replies = ['{}\n{"events": [1]}', '{"events": [1, 2]}']
+    model = SimpleNamespace(invoke=lambda *_, **__: SimpleNamespace(content=replies.pop(0)))
+    monkeypatch.setattr(llm, "get_model", lambda *_, **__: model)
+    assert llm.invoke_json("extractor", MESSAGES) == {"events": [1, 2]}
 
 
 @pytest.mark.parametrize("text", ["no json here", '[{"a": 1}, {"a"', ""])
 def test_missing_or_truncated_json_is_still_an_error(text):
     with pytest.raises(json.JSONDecodeError):
-        llm._parse_json(text)
+        llm._parse_json(text, allow_prose=True)
 
 
 def test_insight_filed_under_another_company_is_dropped(monkeypatch):
@@ -104,3 +114,4 @@ def test_insight_filed_under_another_company_is_dropped(monkeypatch):
 def test_mishearing_hints_reach_only_the_prompts_that_name_companies():
     assert "台燿" in llm.load_prompt("ticker_extractor")["system"]
     assert "台燿" not in llm.load_prompt("sector_verifier")["system"]
+    assert "台燿" not in llm.load_prompt("name_normalizer")["system"]

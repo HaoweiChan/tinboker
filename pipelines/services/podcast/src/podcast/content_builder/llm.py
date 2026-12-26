@@ -258,8 +258,10 @@ _MAX_TOKENS_MAP: dict[str, int] = {
 
 
 # The prompts that turn transcript text into names or symbols share one list of known
-# mishearings, so a new one is added in a single place.
-_ASR_HINT_PROMPTS = {"extractor", "ticker_extractor", "writer", "name_normalizer"}
+# mishearings, so a new one is added in a single place. The name normalizer is left out on
+# purpose: it swaps strings across the finished episode, and with the list in view it
+# picked the nearest listed name (臺波 became 台燿 in 2 of 5 runs, 台玻 in 5 of 5 without).
+_ASR_HINT_PROMPTS = {"extractor", "ticker_extractor", "writer"}
 
 
 @lru_cache(maxsize=16)   # one entry per prompt yaml; keep ahead of the file count
@@ -496,15 +498,20 @@ def _sanitize_json_text(text: str) -> str:
     return text
 
 
-def _parse_json(text: str) -> Any:
-    """Parse a reply as JSON, ignoring prose a model wrote before or after the value.
+def _parse_json(text: str, *, allow_prose: bool = False) -> Any:
+    """Parse a reply as JSON.
 
+    ``allow_prose`` ignores text around the first value, for the Claude CLI, which has no
+    JSON mode. Other providers have one, so there a malformed reply must stay an error and
+    be retried: reading only its first value would pass a fragment off as the whole answer.
     The value may be an array as well as an object: the extractor accepts both.
     """
     text = _sanitize_json_text(text)
     try:
         return json.loads(text, strict=False)
     except json.JSONDecodeError:
+        if not allow_prose:
+            raise
         start = re.search(r"```(?:json)?\s*(?=[\[{])", text) or re.search(r"(?=[\[{])", text)
         if not start:
             raise
@@ -559,7 +566,7 @@ def invoke_json(role: str, messages: list[dict], schema: dict | None = None) -> 
         response_metadata = getattr(response, "response_metadata", None) or {}
         raw = response.content if isinstance(response.content, str) else str(response.content)
         try:
-            parsed = _parse_json(raw)
+            parsed = _parse_json(raw, allow_prose=model_name.startswith(_CLAUDE_PREFIX))
         except json.JSONDecodeError as exc:
             last_err = exc
             if attempt < _MAX_RETRIES:
