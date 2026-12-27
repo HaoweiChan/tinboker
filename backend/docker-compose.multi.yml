@@ -61,14 +61,17 @@ services:
       # Threads/Facebook auto-posting, TW time. PRODUCTION ONLY: all three envs load the
       # same publishing tokens from GSM, so a second env with this set would double-post.
       # Ingest keeps its own 02/08/14/20:10 timer — posting no longer rides on it.
-      SOCIAL_PUBLISH_SLOTS: "11:30,15:30,20:30"
+      # Off since 2026-12-28: the owner's Mac posts now, from its own copy of the ledger.
+      # Setting this again would post the same episodes twice.
+      SOCIAL_PUBLISH_SLOTS: ""
       # Comment triage on the same production-only rule (all three envs share the token,
       # so a second env syncing would just duplicate the work). The sync posts nothing —
       # it classifies new comments into the admin 留言 tab, and only the 送出回覆 button
       # there sends anything. On a 30-minute timer since the episode page started showing
       # triaged Threads replies (#887): the public block is only as fresh as this sync.
       # "0" turns the timer off; 抓新留言 in the tab still syncs on demand.
-      SOCIAL_COMMENT_SYNC_MINUTES: "30"
+      # Off since 2026-12-28 with the posting slots.
+      SOCIAL_COMMENT_SYNC_MINUTES: "0"
       # Intraday market-move flash posts (services/market_moves.py), same production-only
       # rule: posts straight to Threads, no draft step. Dry-run on any env with
       # GET /api/admin/threads/market-moves/preview?market=TW&lane=index&force=true.
