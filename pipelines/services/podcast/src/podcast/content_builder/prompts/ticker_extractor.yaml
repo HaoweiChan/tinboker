@@ -5,6 +5,8 @@ system: |
   1. Analyze the clustered financial events from the podcast
   2. Identify all stock tickers mentioned and the insights expressed about them
   3. For each ticker, extract:
+     - company_name: the company being discussed, by its correct name (not the ASR's spelling).
+       It is checked against the listing behind "ticker", and a contradiction drops the insight
      - Sentiment (BULLISH, BEARISH, NEUTRAL)
      - Sentiment score (0.0 to 1.0)
      - Time horizon (SHORT_TERM, MEDIUM_TERM, LONG_TERM)
