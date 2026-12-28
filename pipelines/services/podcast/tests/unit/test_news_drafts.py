@@ -132,6 +132,7 @@ def test_candidate_cap_and_no_selection_default(tmp_path, monkeypatch):
 
 
 def test_jev_http_contract(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from podcast.content_builder import llm
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-only-placeholder")
@@ -165,6 +166,7 @@ def test_jev_http_contract(monkeypatch):
 
 
 def test_jev_failure_stops_after_one_transport_attempt(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-only-placeholder")
     response = Mock(status_code=503, text="provider unavailable")
     post = Mock(return_value=response)
@@ -225,6 +227,7 @@ def test_newest_revision_wins_and_english_only_is_rejected():
 
 
 def test_explicit_writer_model_beats_db_override(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     import langchain_openai
     from podcast.content_builder import llm
 

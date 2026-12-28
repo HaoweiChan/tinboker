@@ -1,7 +1,7 @@
 """Batch CLI for the news ingest pipeline — ``tinboker-news`` / ``python -m news``.
 
 This is what ``run_news.sh`` (the systemd timer's oneshot) invokes. It bootstraps
-the secrets the pipeline needs (``WIKI_DATABASE_URL``, ``OPENROUTER_API_KEY``)
+the secrets the pipeline needs (``WIKI_DATABASE_URL``)
 then runs the pipeline once.
 """
 
@@ -25,7 +25,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-bootstrap",
         action="store_true",
-        help="skip the secrets bootstrap (WIKI_DATABASE_URL / OPENROUTER_API_KEY already in env)",
+        help="skip the secrets bootstrap (WIKI_DATABASE_URL already in env)",
     )
     return parser.parse_args(argv)
 
@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
 
         bootstrap(
             gsm_vars=(),
-            optional_vars=("WIKI_DATABASE_URL", "OPENROUTER_API_KEY", "TINBOKER_SOCIAL_TOKEN"),
+            optional_vars=("WIKI_DATABASE_URL", "TINBOKER_SOCIAL_TOKEN"),
         )
 
     # Imported after bootstrap so get_repository() sees WIKI_DATABASE_URL.

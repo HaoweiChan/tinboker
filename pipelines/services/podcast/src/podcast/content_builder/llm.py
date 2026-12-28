@@ -1,6 +1,7 @@
 """LLM configuration and prompt loading utilities.
 
-All roles run on OpenRouter (``OPENROUTER_API_KEY`` required).
+The default provider policy permits only the local Claude Code subscription.
+Other provider routes require explicit allowlisting and are not used by the Mac mini pipeline.
 Hidden reasoning is disabled for every call so structured-JSON outputs cannot
 be truncated mid-array by a reasoning budget (reasoning-capable models like
 deepseek-v4-flash ignore the field gracefully).
@@ -9,6 +10,7 @@ Model selection is **entirely config-driven — no model name is hardcoded here*
 so switching models is a one-var change with no code edit. For each role the model
 id is resolved by this precedence:
 
+  0. Runtime required-model pin — ``PIPELINE_LLM_REQUIRED_MODEL``, if set
   1. DB override  — ``pipeline_config_overrides`` (admin config plane), per role
   2. per-role env — ``EXTRACTOR_MODEL`` / ``WRITER_MODEL`` / ``MARP_WRITER_MODEL`` /
      ``TICKER_EXTRACTOR_MODEL`` / ``KEY_INSIGHTS_EXTRACTOR_MODEL`` / ``SOCIAL_COPY_WRITER_MODEL``
@@ -63,7 +65,7 @@ _GENERATION_CONTEXT: ContextVar = ContextVar("generation_context", default=None)
 
 
 class ProviderNotAllowed(RuntimeError):
-    """The draft explicitly disallows this auxiliary model provider."""
+    """The runtime provider policy or draft disallows this model provider."""
 
 
 @contextmanager
@@ -77,6 +79,12 @@ def generation_context(allowed_providers, calls):
 
 def _check_provider(model: str) -> str:
     provider = next((p for p in ("local", "claude") if model.startswith(f"{p}:")), "openrouter")
+    allowed = {p.strip() for p in os.getenv(_ALLOWED_PROVIDERS_ENV, "claude").split(",") if p.strip()}
+    if provider not in allowed:
+        raise ProviderNotAllowed(f"Provider {provider!r} not allowed by {_ALLOWED_PROVIDERS_ENV}")
+    required = os.getenv(_REQUIRED_MODEL_ENV)
+    if required and model != required:
+        raise ProviderNotAllowed(f"Model does not match {_REQUIRED_MODEL_ENV}")
     context = _GENERATION_CONTEXT.get()
     if context is not None and context[0] is not None and provider not in context[0]:
         raise ProviderNotAllowed(f"Auxiliary provider {provider!r} is not allowed by this draft")
@@ -126,6 +134,8 @@ _MAX_RETRIES = 2
 _log = logging.getLogger(__name__)
 
 _GLOBAL_MODEL_ENV = "PIPELINE_LLM_MODEL"  # one var to switch every role at once
+_ALLOWED_PROVIDERS_ENV = "PIPELINE_LLM_PROVIDERS"  # default: subscription only
+_REQUIRED_MODEL_ENV = "PIPELINE_LLM_REQUIRED_MODEL"  # runtime pin, overrides stale role config
 _OPENROUTER_PREFIX = "openrouter:"
 _OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -212,7 +222,8 @@ def _resolve_model(role: str) -> str | None:
     picked up.
     """
     return (
-        _LLM_OVERRIDES.get(f"{role}_model")
+        os.getenv(_REQUIRED_MODEL_ENV)
+        or _LLM_OVERRIDES.get(f"{role}_model")
         or os.getenv(_ROLE_ENV.get(role, ""))
         or os.getenv(_GLOBAL_MODEL_ENV)
         or None
@@ -282,7 +293,7 @@ def _model_name(role: str) -> str:
         raise RuntimeError(
             f"No LLM model configured for role '{role}'. Set {_GLOBAL_MODEL_ENV} "
             f"(applies to all roles) or {env} (this role only) — "
-            f"e.g. {_GLOBAL_MODEL_ENV}=openrouter:<provider>/<model>."
+            f"e.g. {_GLOBAL_MODEL_ENV}=claude:claude-haiku-5-5."
         )
     return model
 
@@ -293,6 +304,8 @@ def _model_source(role: str) -> str:
     Returns the DB override, the per-role env var name, the global var name, or
     "unset", mirroring the precedence in ``_resolve_model``.
     """
+    if os.getenv(_REQUIRED_MODEL_ENV):
+        return _REQUIRED_MODEL_ENV
     if _LLM_OVERRIDES.get(f"{role}_model"):
         return "db_override"
     if os.getenv(_ROLE_ENV.get(role, "")):
@@ -311,7 +324,8 @@ def effective_llm_config() -> dict[str, Any]:
     Read-only and secret-free — safe to surface on the admin ``/api/config`` endpoint
     so the Pipeline Settings page reflects reality instead of a static file.
     """
-    cfg: dict[str, Any] = {"default_provider": "openrouter"}
+    allowed = {p.strip() for p in os.getenv(_ALLOWED_PROVIDERS_ENV, "claude").split(",") if p.strip()}
+    cfg: dict[str, Any] = {"default_provider": next(iter(allowed)) if len(allowed) == 1 else ("mixed" if allowed else "none")}
     for role in _ROLE_ENV:
         cfg[f"{role}_model"] = _resolve_model(role)
     cfg["temperatures"] = dict(_TEMPERATURE_MAP)
@@ -365,7 +379,7 @@ class _ClaudeCLI:
         system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
         prompt = "\n\n".join(m["content"] for m in messages if m["role"] != "system")
         # An inherited API key would silently bill per token instead of the subscription.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))}
         command = [
             "claude", "-p", "--model", self.model,
             "--effort", os.getenv(_CLAUDE_EFFORT_ENV) or "medium",
@@ -521,8 +535,8 @@ def _parse_json(text: str, *, allow_prose: bool = False) -> Any:
 def _json_kwargs(model: str) -> dict[str, Any]:
     """OpenAI-compatible JSON-mode hint for ``model.invoke``.
 
-    All models now run on OpenRouter, so we always use the OpenAI response_format.
-    Models that don't support it ignore it; the retry loop in invoke_json recovers.
+    Only OpenAI-compatible providers receive the response_format hint.
+    The local Claude CLI has no JSON-mode flag.
     """
     if model.startswith(_CLAUDE_PREFIX):
         return {}  # no such switch on the CLI, and a non-empty value would double every failure

@@ -63,6 +63,7 @@ def test_summarize_rerun_replaces_ticker_rows_even_for_empty_snapshot(monkeypatc
 
 
 def test_key_insights_fallback_does_not_claim_generated_provenance(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from types import SimpleNamespace
 
     from src.podcast.content_builder import llm
@@ -101,6 +102,7 @@ def test_summarize_conversion_clears_all_inline_artifact_aliases():
 
 
 def test_nine_valid_key_insights_keep_generated_provenance(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from types import SimpleNamespace
 
     from src.podcast.content_builder import llm
@@ -126,6 +128,7 @@ def test_nine_valid_key_insights_keep_generated_provenance(monkeypatch):
 
 
 def test_name_normalizer_call_is_included_in_pipeline_provenance(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from types import SimpleNamespace
 
     from src.podcast.content_builder import graph, llm

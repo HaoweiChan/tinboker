@@ -34,6 +34,7 @@ def captured(monkeypatch):
 
 
 def test_provider_order_is_forwarded_to_openrouter(captured, monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     monkeypatch.setenv("PIPELINE_LLM_MODEL", "openrouter:deepseek/deepseek-v4-pro")
     monkeypatch.setenv("OPENROUTER_PROVIDER_ORDER", "StreamLake, Baidu")
 
@@ -48,6 +49,7 @@ def test_provider_order_is_forwarded_to_openrouter(captured, monkeypatch):
 
 
 def test_no_provider_key_when_the_env_var_is_unset(captured, monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     monkeypatch.setenv("PIPELINE_LLM_MODEL", "openrouter:deepseek/deepseek-v4-pro")
 
     client = llm.get_model("writer")
@@ -56,6 +58,7 @@ def test_no_provider_key_when_the_env_var_is_unset(captured, monkeypatch):
 
 
 def test_generated_provenance_uses_response_identity_and_hashes_only(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     import hashlib
     from types import SimpleNamespace
 
@@ -86,6 +89,7 @@ def test_generated_provenance_uses_response_identity_and_hashes_only(monkeypatch
 
 
 def test_malformed_retries_do_not_create_generated_provenance(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from types import SimpleNamespace
 
     response = SimpleNamespace(
@@ -105,6 +109,7 @@ def test_malformed_retries_do_not_create_generated_provenance(monkeypatch):
 
 
 def test_local_prefix_points_the_client_at_our_own_server(captured, monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "local")
     monkeypatch.setenv("EXTRACTOR_MODEL", "local:qwen3:30b-a3b-instruct-2507-q4_K_M")
     monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://mac-mini:11434/v1")
 
@@ -117,6 +122,7 @@ def test_local_prefix_points_the_client_at_our_own_server(captured, monkeypatch)
 
 
 def test_local_prefix_without_a_base_url_fails_loud(captured, monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "local")
     monkeypatch.setenv("EXTRACTOR_MODEL", "local:qwen3:30b")
 
     with pytest.raises(RuntimeError, match="LOCAL_LLM_BASE_URL"):
@@ -124,6 +130,7 @@ def test_local_prefix_without_a_base_url_fails_loud(captured, monkeypatch):
 
 
 def test_decisions_model_is_refused_by_the_chat_path(captured, monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     monkeypatch.setenv("SECTOR_VERIFIER_MODEL", "decisions:typesafe/jev-1.13")
 
     assert llm.is_decisions_model("sector_verifier") is True
@@ -132,6 +139,7 @@ def test_decisions_model_is_refused_by_the_chat_path(captured, monkeypatch):
 
 
 def test_decide_keeps_default_retry_behavior(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     from unittest.mock import Mock, call
 
     import requests
