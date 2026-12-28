@@ -83,6 +83,10 @@ def test_generated_provenance_uses_response_identity_and_hashes_only(monkeypatch
     assert writer["model_evidence"] == "response"
     assert writer["provider"] == "actual-provider"
     assert writer["provider_evidence"] == "response"
+    assert writer["route"] == "openrouter"
+    assert writer["requested_model"] == "openrouter:requested/model"
+    assert calls[0]["route"] == "openrouter"
+    assert calls[0]["requested_model"] == "openrouter:requested/model"
     assert writer["output_sha256"] == hashlib.sha256(response.content.encode()).hexdigest()
     assert "private prompt" not in repr(metadata)
     assert "generated article" not in repr(metadata)

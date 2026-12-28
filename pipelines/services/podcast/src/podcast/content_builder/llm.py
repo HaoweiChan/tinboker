@@ -101,9 +101,12 @@ def _record_call(
 ) -> None:
     context = _GENERATION_CONTEXT.get()
     if context is not None:
+        route = _check_provider(model)
         record = {
             "role": role,
-            "provider": response_provider or _check_provider(model),
+            "route": route,
+            "requested_model": model,
+            "provider": response_provider or route,
             "provider_evidence": "response" if response_provider else "route",
             "model": response_model or model.split(":", 1)[-1],
             "model_evidence": "response" if response_model else "request",
