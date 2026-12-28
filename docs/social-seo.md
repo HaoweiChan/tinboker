@@ -66,7 +66,7 @@ Example composed post (181/500 chars):
 | `THREADS_MAX_AGE_DAYS` | no (default 4) | Recency guard — only post episodes published within N days. Caps blast radius even if the ledger is wiped. |
 | `SOCIAL_PUBLISH_SLOTS` | to auto-post | TW times, e.g. `11:30,15:30,20:30`. Empty ⇒ this env never auto-posts. **Set it on exactly one environment** — dev/staging/prod all load the same tokens. |
 | `SOCIAL_PUBLISH_SCAN_LIMIT` | no (default 10) | How many recent episodes each slot scans; the ledger decides what actually posts. |
-| `SOCIAL_COMMENT_SYNC_MINUTES` | to answer comments | How often to pull + triage new comments. 0 (default) = off. Same one-environment rule. **`30` on production** (set in `docker-compose.multi.yml`): the episode page shows triaged Threads replies, so the public block is only as fresh as this sync. The sync posts nothing. |
+| `SOCIAL_COMMENT_SYNC_MINUTES` | to answer comments | How often to pull + triage new comments. 0 (default) = off. Same one-environment rule. **`30` on production until 2026-12-28, now `0`** (set in `docker-compose.multi.yml`): the episode page shows triaged Threads replies, so the public block is only as fresh as this sync. The sync posts nothing. |
 | `SOCIAL_COMMENT_MODEL` | no (default `google/gemini-3.1-flash-lite`) | OpenRouter model used to classify a comment and draft a reply. |
 | `SITE_URL` | no (default `https://tinboker.com`) | Origin used for episode permalinks. |
 
@@ -78,6 +78,11 @@ Example composed post (181/500 chars):
 | GET | `/api/admin/threads/posts` | admin JWT | The idempotency ledger (what's been posted). |
 
 ### When posting happens
+
+> **Since 2026-12-28 no server environment posts.** The owner's Mac runs the same publisher
+> on the same three slots, against its own copy of the database and ledger, so setting
+> `SOCIAL_PUBLISH_SLOTS` on any environment again would post episodes twice. Comment triage
+> is off too. The rest of this section describes the server schedule as it was.
 
 The backend posts on its own schedule (`SOCIAL_PUBLISH_SLOTS`, TW time), checked by the
 60s social worker. Ingest no longer triggers posting: it runs four times a day
