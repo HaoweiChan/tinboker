@@ -115,3 +115,12 @@ def test_mishearing_hints_reach_only_the_prompts_that_name_companies():
     assert "台燿" in llm.load_prompt("ticker_extractor")["system"]
     assert "台燿" not in llm.load_prompt("sector_verifier")["system"]
     assert "台燿" not in llm.load_prompt("name_normalizer")["system"]
+
+
+def test_quarterly_growth_hint_preserves_ordinary_language():
+    text = llm.load_prompt("asr_mishearings")["system"]
+    line = next(row for row in text.splitlines() if "即增率" in row)
+    assert "→ 季增、季增率、季增長" in line
+    assert "不可寫成年增" in line
+    for phrase in ("立即增強", "立即增長", "隨即增加", "旋即增資"):
+        assert phrase in line
