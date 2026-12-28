@@ -234,6 +234,7 @@ def _generation_metadata(calls: list[dict[str, Any]]) -> dict[str, Any]:
 
     `model` and `provider` come from response metadata when the provider returns
     them, otherwise they are explicitly marked as request/route evidence.
+    Route and requested_model record the server dispatch path, not billing.
     Prompt and completion content never leave memory; only hashes are stored.
     """
     role_aliases = {"key_insights_extractor": "key_insights"}
@@ -250,5 +251,6 @@ def _generation_metadata(calls: list[dict[str, Any]]) -> dict[str, Any]:
             "model_evidence": call.get("model_evidence", "request"),
             "generated_at": call["generated_at"],
             "output_sha256": call["output_sha256"],
+            **{key: call[key] for key in ("route", "requested_model") if key in call},
         }
     return {"version": 1, "roles": roles, "calls": calls}
