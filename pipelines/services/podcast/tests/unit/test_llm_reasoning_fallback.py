@@ -39,6 +39,7 @@ class _MandatoryReasoningModel:
 
 
 def test_it_rebuilds_the_client_with_reasoning_enabled_and_succeeds(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     built: list[bool] = []
 
     def fake_get_model(role, *, disable_reasoning=True):
@@ -54,6 +55,7 @@ def test_it_rebuilds_the_client_with_reasoning_enabled_and_succeeds(monkeypatch)
 
 
 def test_an_unrelated_error_is_not_swallowed_as_a_reasoning_problem(monkeypatch):
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     class _AlwaysBroken:
         def invoke(self, messages, **kwargs):
             raise RuntimeError("Error code: 500 - upstream exploded")
@@ -68,6 +70,7 @@ def test_an_unrelated_error_is_not_swallowed_as_a_reasoning_problem(monkeypatch)
 def test_reasoning_enabled_clients_get_extra_completion_headroom(monkeypatch):
     """Reasoning tokens share the completion budget, so the fallback needs room or the
     JSON truncates mid-array — the failure disabling reasoning was there to prevent."""
+    monkeypatch.setenv("PIPELINE_LLM_PROVIDERS", "openrouter")
     captured: dict = {}
 
     class _FakeChatOpenAI:
